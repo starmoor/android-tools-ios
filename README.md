@@ -1,0 +1,110 @@
+# android-tools-ios
+
+[English](#english)
+
+面向越狱 iOS 的有线 USB-C **`adb`** 与 **`fastboot`** 命令行工具集。
+
+直接用一条 USB-C 线把 iPhone 连到 Android 手机（或经由 USB-C 扩展坞），就能在 iPhone 终端里执行 `adb shell`、`adb push/pull`、`adb install`、`adb forward` 和 `fastboot flash/boot` 等操作，不需要电脑，也不依赖 Wi-Fi 无线调试。
+
+## 它解决了什么问题
+
+- **插上即用**：USB-C iPhone 直连 Android 手机时默认只充电，本工具会自动切到 USB 主机模式，不需要手动切换。
+- **开箱即用的 USB 权限**：安装脚本自动为 `adb` 与 `fastboot` 签好 IOKit USB Host 与 USB-C PD 权限，配合 Procursus 原版 `libusb-1.0-0` 即可直接以普通 `mobile` 用户运行。
+- **原生轻量实现**：纯 C 实现，零重型 C++/BoringSSL/protobuf 依赖；RSA-2048 鉴权直接调用 iOS 原生 `Security.framework`，密钥按标准 PEM 格式保存在 `~/.android/adbkey`（也兼容从电脑复制过来的密钥）。
+- **同时覆盖 `adb` 与 `fastboot`**：`adb` 支持有线 USB 与无线 TCP；`fastboot` 支持原始镜像与 Android Sparse 镜像，大镜像超出 `max-download-size` 时自动分片刷写。
+
+## 支持命令
+
+- **`adb`**：`devices [-l]`、`wait-for-device`、`shell`（交互式 PTY / 单条命令）、`exec-out`、`push` / `pull`（支持单文件与目录递归）、`ls`、`install`、`uninstall`、`sideload`、`logcat`、`reboot`、`remount`、`tcpip`、`usb`、`root`、`unroot`、`get-state`、`get-serialno`、`connect`、`forward`
+- **`fastboot`**：`devices`、`getvar`、`flash`、`boot`、`erase`、`set_active`、`oem`、`flashing`、`reboot`、`continue`
+
+## 环境要求
+
+- 已越狱的 iOS 14+ 设备（rootless `iphoneos-arm64` 或 roothide `iphoneos-arm64e`）
+- 已安装 Procursus 的 `libusb-1.0-0` 和 `ldid`
+- USB-C iPhone 支持全自动角色切换；Lightning 机型可通过苹果官方 USB 相机转换器（CCK）以 Host 模式连接
+
+## 安装与使用
+
+见文末 [安装 / Installation](#安装--installation)、[常用命令 / Usage](#常用命令--usage) 与 [从源码构建 / Build from Source](#从源码构建--build-from-source)。
+
+---
+
+# English
+
+Wired USB-C **`adb`** and **`fastboot`** CLI tools for jailbroken iOS.
+
+Connect an Android phone to your iPhone over a USB-C cable (or a USB-C hub) and run `adb shell`, `adb push/pull`, `adb install`, `adb forward`, and `fastboot flash/boot` directly from an iOS terminal — no computer or Wi-Fi debugging required.
+
+## What It Solves
+
+- **Plug-and-Play USB-C Connection**: Automatically switches a USB-C iPhone from charging-only mode into USB Host mode without manual intervention.
+- **Ready-to-Run Entitlements**: Package installation signs both `adb` and `fastboot` with the required IOKit USB Host and USB-C PD entitlements so they run directly as non-root `mobile` on top of stock Procursus `libusb-1.0-0`.
+- **Lightweight Native C Implementation**: Zero C++/BoringSSL/protobuf bloat. ADB RSA-2048 authentication uses Apple's native `Security.framework` and stores standard PEM keys at `~/.android/adbkey` (compatible with keys copied from a desktop host).
+- **Both `adb` and `fastboot` Included**: `adb` supports both wired USB and TCP (`-s host:port`); `fastboot` handles raw and Android sparse images with automatic chunked sparse splitting when an image exceeds `max-download-size`.
+
+## Supported Commands
+
+- **`adb`**: `devices [-l]`, `wait-for-device`, `shell` (interactive PTY or single command), `exec-out`, `push` / `pull` (files and recursive directories), `ls`, `install`, `uninstall`, `sideload`, `logcat`, `reboot`, `remount`, `tcpip`, `usb`, `root`, `unroot`, `get-state`, `get-serialno`, `connect`, `forward`
+- **`fastboot`**: `devices`, `getvar`, `flash`, `boot`, `erase`, `set_active`, `oem`, `flashing`, `reboot`, `continue`
+
+## Requirements
+
+- Jailbroken iOS 14+ (rootless `iphoneos-arm64` or roothide `iphoneos-arm64e`)
+- Stock Procursus `libusb-1.0-0` and `ldid`
+- USB-C iPhones support automatic PD Host switching; Lightning iPhones work via Apple's Lightning to USB Camera Adapter
+
+---
+
+## 安装 / Installation
+
+```sh
+# Install dependencies from Procursus / Sileo
+sudo apt update && sudo apt install libusb-1.0-0 ldid
+
+# Install package (choose arm64 for rootless or arm64e for roothide)
+sudo dpkg -i com.starmoor.android-tools_0.1.0_iphoneos-arm64e.deb
+```
+
+## 常用命令 / Usage
+
+```sh
+# List connected USB devices (auto-swaps USB-C iPhone to Host if needed)
+adb devices -l
+
+# Interactive shell or single command
+adb shell
+adb shell "uname -a; getprop ro.product.model"
+
+# File transfer & APK install
+adb push app.apk /data/local/tmp/
+adb pull /data/local/tmp/log.txt ./
+adb install -r app.apk
+
+# Port forwarding & wireless TCP ADB
+adb forward tcp:8080 tcp:8080
+adb -s 192.168.1.50:5555 shell id
+
+# Fastboot
+fastboot devices
+fastboot getvar all
+fastboot flash boot boot.img
+fastboot reboot
+```
+
+## 从源码构建 / Build from Source
+
+Requires an iOS SDK (e.g. Theos `iPhoneOS16.5.sdk`), sibling [iUSBHost](https://github.com/starmoor/iUSBHost) checkout, `ldid`, and `dpkg-deb`:
+
+```sh
+git clone https://github.com/starmoor/iUSBHost.git
+git clone https://github.com/starmoor/android-tools-ios.git
+cd android-tools-ios
+
+# Build binaries + rootless & roothide .deb packages
+make deb
+```
+
+## 许可证 / License
+
+[MIT](LICENSE)
