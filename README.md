@@ -18,6 +18,18 @@
 - **`adb`**：`devices [-l]`、`wait-for-device`、`shell`（交互式 PTY / 单条命令）、`exec-out`、`push` / `pull`（支持单文件与目录递归）、`ls`、`install`、`uninstall`、`sideload`、`logcat`、`reboot`、`remount`、`tcpip`、`usb`、`root`、`unroot`、`get-state`、`get-serialno`、`connect`、`forward`
 - **`fastboot`**：`devices`、`getvar`、`flash`、`boot`、`erase`、`set_active`、`oem`、`flashing`、`reboot`、`continue`
 
+## 与官方 `adb` 的区别（防误用）
+
+本项目的 `adb` 是面向 iOS 从零实现的无守护进程精简客户端，并非官方 AOSP `adb` 的移植，行为存在以下差异：
+
+- **无常驻 `adb server`**：每次命令直连设备、退出即释放。因此**不支持多终端并发共用同一条 USB 连接**；`adb connect <host:port>` 仅用于测试连通性，后续命令需显式指定 `-s <host:port>`。
+- **端口转发为前台单连接**：`adb forward` 会阻塞在当前终端（Ctrl-C 退出），且一次仅处理一个串行连接，不支持 `forward --list` 与 `adb reverse`。
+- **协议为经典实现**：
+  - `shell` 使用传统 `shell:` 协议，暂不分离 stdout/stderr、不透传远程退出码，也不同步终端窗口尺寸变化（`SIGWINCH`）。
+  - `push`/`pull` 使用 `sync` v1，单文件受 32-bit 4 GB 上限限制，且采用停等流控（无滑动窗口与压缩传输）。
+  - 无线调试仅支持传统明文 TCP（`adb tcpip 5555`），不支持 Android 11+ 的 `adb pair` / TLS / mDNS 自动发现。
+- **命令子集**：不支持 `install-multiple`（Split APK）、`bugreport`、`backup/restore`、`jdwp`、`emu` 等进阶命令。
+
 ## 环境要求
 
 - 已越狱的 iOS 14+ 设备（rootless `iphoneos-arm64` 或 roothide `iphoneos-arm64e`）
@@ -47,6 +59,18 @@ Connect an Android phone to your iPhone over a USB-C cable (or a USB-C hub) and 
 
 - **`adb`**: `devices [-l]`, `wait-for-device`, `shell` (interactive PTY or single command), `exec-out`, `push` / `pull` (files and recursive directories), `ls`, `install`, `uninstall`, `sideload`, `logcat`, `reboot`, `remount`, `tcpip`, `usb`, `root`, `unroot`, `get-state`, `get-serialno`, `connect`, `forward`
 - **`fastboot`**: `devices`, `getvar`, `flash`, `boot`, `erase`, `set_active`, `oem`, `flashing`, `reboot`, `continue`
+
+## Differences from Official `adb`
+
+This `adb` is a lightweight, daemonless clean-room C client for iOS rather than a port of AOSP `adb`. Keep these differences in mind:
+
+- **No persistent `adb server`**: Each invocation connects directly to the device and exits cleanly. Concurrent access to the same USB device from multiple terminals is **not supported**. `adb connect <host:port>` only verifies reachability; pass `-s <host:port>` on subsequent commands.
+- **Foreground single-client forwarding**: `adb forward` runs in the foreground (stop with Ctrl-C) and handles one client connection at a time. `forward --list` and `adb reverse` are not supported.
+- **Classic protocol subset**:
+  - `shell` uses legacy `shell:` (no separate stdout/stderr, no remote exit code propagation, no terminal resize `SIGWINCH`).
+  - `push`/`pull` uses `sync` v1 (4 GB single-file limit, stop-and-wait flow control, no compression).
+  - Wireless debugging supports plain TCP (`adb tcpip 5555`) only — Android 11+ `adb pair` / TLS / mDNS discovery is not supported.
+- **Command subset**: Advanced commands such as `install-multiple` (split APKs), `bugreport`, `backup/restore`, `jdwp`, and `emu` are not implemented.
 
 ## Requirements
 
