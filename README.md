@@ -30,6 +30,18 @@
   - 无线调试仅支持传统明文 TCP（`adb tcpip 5555`），不支持 Android 11+ 的 `adb pair` / TLS / mDNS 自动发现。
 - **命令子集**：不支持 `install-multiple`（Split APK）、`bugreport`、`backup/restore`、`jdwp`、`emu` 等进阶命令。
 
+## 路线图
+
+| 状态 | 方向 / 能力 | 说明 |
+| :--- | :--- | :--- |
+| **已实现** | 有线 USB-C 自动切 Host、原生 RSA-2048 鉴权、roothide 路径兼容 | 无常驻守护进程、零重型依赖，覆盖核心 `adb` 与 `fastboot` 命令 |
+| **计划支持** | `shell_v2` 协议 | 分离 stdout/stderr、透传远程退出码、同步终端窗口缩放（`SIGWINCH`） |
+| **计划支持** | `sync` v2（无压缩）与 `delayed_ack` 流控 | 突破单文件 4 GB 上限，提升大文件 `push`/`pull` 吞吐 |
+| **计划支持** | 全局 `--json` 结构化输出 | 为 `devices`、`ls` 等查询命令提供机器可读输出，便于脚本与自动化 |
+| **计划支持** | 高层便捷命令：`screenshot` / `open` / `app` / `ui` | 封装截屏、打开链接、应用启停与列表、基础 UI 交互，减少手敲 `adb shell` |
+| **计划支持** | `install-multiple` | 支持 Split APK / 多包流式安装 |
+| **暂不计划** | 常驻 `adb server`、Android 11+ `adb pair`/TLS/mDNS、`sync` 压缩、`backup/restore`/`emu`/`jdwp` | 保持无常驻、轻量零重型依赖定位；无线调试可插线执行 `adb tcpip 5555` |
+
 ## 环境要求
 
 - 已越狱的 iOS 14+ 设备（rootless `iphoneos-arm64` 或 roothide `iphoneos-arm64e`）
@@ -71,6 +83,18 @@ This `adb` is a lightweight, daemonless clean-room C client for iOS rather than 
   - `push`/`pull` uses `sync` v1 (4 GB single-file limit, stop-and-wait flow control, no compression).
   - Wireless debugging supports plain TCP (`adb tcpip 5555`) only — Android 11+ `adb pair` / TLS / mDNS discovery is not supported.
 - **Command subset**: Advanced commands such as `install-multiple` (split APKs), `bugreport`, `backup/restore`, `jdwp`, and `emu` are not implemented.
+
+## Roadmap
+
+| Status | Feature | Notes |
+| :--- | :--- | :--- |
+| **Done** | Auto USB-C Host swap, native RSA-2048 auth, roothide path mapping | Daemonless, zero heavy dependencies, core `adb` & `fastboot` commands |
+| **Planned** | `shell_v2` protocol | Separate stdout/stderr, remote exit codes, terminal resize (`SIGWINCH`) |
+| **Planned** | `sync` v2 (uncompressed) & `delayed_ack` flow control | Remove 4 GB single-file limit and improve bulk `push`/`pull` throughput |
+| **Planned** | Global `--json` output | Machine-readable output for `devices`, `ls`, and query commands |
+| **Planned** | High-level ergonomics: `screenshot`, `open`, `app`, `ui` | One-line screenshot, URL open, app list/launch/stop, and basic UI actions |
+| **Planned** | `install-multiple` | Split APK / multi-package session installation |
+| **Won't Do** | Persistent `adb server`, Android 11+ `adb pair`/TLS/mDNS, `sync` compression, `backup/restore`/`emu`/`jdwp` | Keep the tool daemonless and lightweight; use `adb tcpip 5555` for wireless TCP |
 
 ## Requirements
 
