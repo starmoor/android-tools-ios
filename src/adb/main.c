@@ -1,4 +1,5 @@
 #include "adb/adb_proto.h"
+#include "adb/adb_shell.h"
 #include "adb/adb_sync.h"
 #include "common/at_usb.h"
 
@@ -7,14 +8,12 @@
 #include <libgen.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <termios.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
@@ -111,134 +110,6 @@ static int run_simple_service(adb_conn_t *conn, const char *dest, bool print_out
         free(data);
     }
     adb_stream_close(conn, &st);
-    return 0;
-}
-
-/* --- Interactive PTY Shell --- */
-
-typedef struct {
-    adb_conn_t     *conn;
-    adb_stream_t   *st;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    bool            can_write;
-    bool            closed;
-} shell_io_t;
-
-static void *shell_reader_thread(void *arg) {
-    shell_io_t *io = (shell_io_t *)arg;
-    while (!g_stop) {
-        adb_msg_t msg;
-        uint8_t *data = NULL;
-        int rc = adb_recv_msg(io->conn, &msg, &data, 250);
-        if (rc == IUH_LIBUSB_ERROR_TIMEOUT) continue;
-        if (rc != 0) {
-            free(data);
-            break;
-        }
-        if (msg.arg1 != io->st->local_id) {
-            free(data);
-            continue;
-        }
-        if (msg.command == A_WRTE) {
-            if (data && msg.data_length > 0) {
-                (void)write(STDOUT_FILENO, data, msg.data_length);
-            }
-            free(data);
-            adb_send_msg(io->conn, A_OKAY, io->st->local_id, io->st->remote_id, NULL, 0, 5000);
-        } else if (msg.command == A_OKAY) {
-            free(data);
-            pthread_mutex_lock(&io->mu);
-            io->can_write = true;
-            pthread_cond_signal(&io->cv);
-            pthread_mutex_unlock(&io->mu);
-        } else if (msg.command == A_CLSE) {
-            free(data);
-            adb_send_msg(io->conn, A_CLSE, io->st->local_id, io->st->remote_id, NULL, 0, 2000);
-            break;
-        } else {
-            free(data);
-        }
-    }
-    pthread_mutex_lock(&io->mu);
-    io->closed = true;
-    io->can_write = true;
-    pthread_cond_broadcast(&io->cv);
-    pthread_mutex_unlock(&io->mu);
-    return NULL;
-}
-
-static int run_interactive_shell(adb_conn_t *conn) {
-    adb_stream_t st;
-    if (adb_stream_open(conn, "shell:", &st, 10000) != 0) {
-        fprintf(stderr, "adb: failed to open interactive shell\n");
-        return 1;
-    }
-
-    struct termios orig_tio;
-    bool raw_tty = false;
-    if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &orig_tio) == 0) {
-        struct termios raw = orig_tio;
-        cfmakeraw(&raw);
-        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
-            raw_tty = true;
-        }
-    }
-
-    shell_io_t io;
-    memset(&io, 0, sizeof(io));
-    io.conn = conn;
-    io.st = &st;
-    io.can_write = true;
-    pthread_mutex_init(&io.mu, NULL);
-    pthread_cond_init(&io.cv, NULL);
-
-    pthread_t th;
-    pthread_create(&th, NULL, shell_reader_thread, &io);
-
-    uint8_t buf[1024];
-    while (!g_stop) {
-        pthread_mutex_lock(&io.mu);
-        bool done = io.closed;
-        pthread_mutex_unlock(&io.mu);
-        if (done) break;
-
-        struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
-        int pr = poll(&pfd, 1, 100);
-        if (pr <= 0) continue;
-        if (!(pfd.revents & POLLIN)) {
-            if (pfd.revents & (POLLHUP | POLLERR)) break;
-            continue;
-        }
-
-        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-        if (n <= 0) break;
-
-        pthread_mutex_lock(&io.mu);
-        while (!io.can_write && !io.closed && !g_stop) {
-            pthread_cond_wait(&io.cv, &io.mu);
-        }
-        if (io.closed || g_stop) {
-            pthread_mutex_unlock(&io.mu);
-            break;
-        }
-        io.can_write = false;
-        pthread_mutex_unlock(&io.mu);
-
-        if (adb_send_msg(conn, A_WRTE, st.local_id, st.remote_id, buf, (uint32_t)n, 5000) != 0) {
-            break;
-        }
-    }
-
-    adb_stream_close(conn, &st);
-    g_stop = 1;
-    pthread_join(th, NULL);
-    pthread_cond_destroy(&io.cv);
-    pthread_mutex_destroy(&io.mu);
-
-    if (raw_tty) {
-        tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
-    }
     return 0;
 }
 
@@ -473,13 +344,11 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "shell") == 0) {
         if (cmd_argc == 0 && isatty(STDIN_FILENO)) {
-            rc = run_interactive_shell(&conn);
+            rc = adb_shell_interactive(&conn, &g_stop);
         } else {
-            char dest[4096];
             char joined[4000];
             join_args(cmd_argc, cmd_argv, joined, sizeof(joined));
-            snprintf(dest, sizeof(dest), "shell:%s", joined);
-            rc = run_simple_service(&conn, dest, true);
+            rc = adb_shell_exec(&conn, joined, &g_stop);
         }
     } else if (strcmp(cmd, "exec-out") == 0) {
         if (cmd_argc < 1) {
@@ -534,10 +403,10 @@ int main(int argc, char **argv) {
             snprintf(remote_apk, sizeof(remote_apk), "/data/local/tmp/%s", basename(tmp_copy));
             rc = adb_sync_push(&conn, apk, remote_apk);
             if (rc == 0) {
-                char dest[PATH_MAX + 320];
-                snprintf(dest, sizeof(dest), "shell:pm install %s'%s'; rm -f '%s'",
+                char scmd[PATH_MAX + 320];
+                snprintf(scmd, sizeof(scmd), "pm install %s'%s'; _rc=$?; rm -f '%s'; exit $_rc",
                          pm_flags, remote_apk, remote_apk);
-                rc = run_simple_service(&conn, dest, true);
+                rc = adb_shell_exec(&conn, scmd, &g_stop);
             }
         }
     } else if (strcmp(cmd, "uninstall") == 0) {
@@ -545,10 +414,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: adb uninstall [-k] <package>\n");
             rc = 2;
         } else {
-            char joined[512], dest[600];
+            char joined[512], scmd[600];
             join_args(cmd_argc, cmd_argv, joined, sizeof(joined));
-            snprintf(dest, sizeof(dest), "shell:pm uninstall %s", joined);
-            rc = run_simple_service(&conn, dest, true);
+            snprintf(scmd, sizeof(scmd), "pm uninstall %s", joined);
+            rc = adb_shell_exec(&conn, scmd, &g_stop);
         }
     } else if (strcmp(cmd, "sideload") == 0) {
         if (cmd_argc < 1) {
@@ -558,10 +427,10 @@ int main(int argc, char **argv) {
             rc = adb_sideload(&conn, cmd_argv[0], &g_stop);
         }
     } else if (strcmp(cmd, "logcat") == 0) {
-        char joined[2048], dest[2100];
+        char joined[2048], scmd[2100];
         join_args(cmd_argc, cmd_argv, joined, sizeof(joined));
-        snprintf(dest, sizeof(dest), "shell:logcat %s", joined);
-        rc = run_simple_service(&conn, dest, true);
+        snprintf(scmd, sizeof(scmd), "logcat %s", joined);
+        rc = adb_shell_exec(&conn, scmd, &g_stop);
     } else if (strcmp(cmd, "reboot") == 0) {
         char dest[128];
         snprintf(dest, sizeof(dest), "reboot:%s", cmd_argc >= 1 ? cmd_argv[0] : "");

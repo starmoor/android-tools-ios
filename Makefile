@@ -29,6 +29,7 @@ COMMON_RSA_SRC := src/common/at_rsa.c
 
 ADB_SRCS := $(COMMON_USB_SRC) $(COMMON_RSA_SRC) \
             src/adb/adb_transport.c \
+            src/adb/adb_shell.c \
             src/adb/adb_sync.c \
             src/adb/main.c
 

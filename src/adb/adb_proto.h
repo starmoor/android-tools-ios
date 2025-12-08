@@ -25,6 +25,14 @@
 #define ADB_AUTH_SIGNATURE    2u
 #define ADB_AUTH_RSAPUBLICKEY 3u
 
+/* Negotiated peer feature flags (parsed from A_CNXN banner features=...) */
+#define ADB_FEAT_SHELL_V2    (1u << 0)
+#define ADB_FEAT_CMD         (1u << 1)
+#define ADB_FEAT_STAT_V2     (1u << 2)
+#define ADB_FEAT_LS_V2       (1u << 3)
+#define ADB_FEAT_SENDRECV_V2 (1u << 4)
+#define ADB_FEAT_DELAYED_ACK (1u << 5)
+
 typedef struct {
     uint32_t command;
     uint32_t arg0;
@@ -45,6 +53,7 @@ typedef struct {
     int                  sock_fd;
     uint32_t             max_payload;
     uint32_t             peer_version;
+    uint32_t             features;
     uint32_t             next_local_id;
     char                 serial[128];
     char                 banner[512];

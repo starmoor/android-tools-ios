@@ -133,6 +133,35 @@ int adb_recv_msg(adb_conn_t *conn, adb_msg_t *msg, uint8_t **out_data,
     return 0;
 }
 
+static uint32_t parse_peer_features(const char *banner) {
+    if (!banner) return 0;
+    const char *p = strstr(banner, "features=");
+    if (!p) return 0;
+    p += 9; /* skip "features=" */
+
+    uint32_t feats = 0;
+    while (*p && *p != ';') {
+        const char *start = p;
+        while (*p && *p != ',' && *p != ';') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 8 && memcmp(start, "shell_v2", 8) == 0) {
+            feats |= ADB_FEAT_SHELL_V2;
+        } else if (len == 3 && memcmp(start, "cmd", 3) == 0) {
+            feats |= ADB_FEAT_CMD;
+        } else if (len == 7 && memcmp(start, "stat_v2", 7) == 0) {
+            feats |= ADB_FEAT_STAT_V2;
+        } else if (len == 5 && memcmp(start, "ls_v2", 5) == 0) {
+            feats |= ADB_FEAT_LS_V2;
+        } else if (len == 11 && memcmp(start, "sendrecv_v2", 11) == 0) {
+            feats |= ADB_FEAT_SENDRECV_V2;
+        } else if (len == 11 && memcmp(start, "delayed_ack", 11) == 0) {
+            feats |= ADB_FEAT_DELAYED_ACK;
+        }
+        if (*p == ',') p++;
+    }
+    return feats;
+}
+
 static int adb_handshake(adb_conn_t *conn, bool quiet, char *err_buf, size_t err_cap) {
     const char *host_banner = "host::features=cmd,stat_v2,shell_v2";
     if (adb_send_msg(conn, A_CNXN, A_VERSION, ADB_MAX_PAYLOAD,
@@ -174,6 +203,7 @@ static int adb_handshake(adb_conn_t *conn, bool quiet, char *err_buf, size_t err
                                     : sizeof(conn->banner) - 1;
                 memcpy(conn->banner, data, copy_n);
                 conn->banner[copy_n] = '\0';
+                conn->features = parse_peer_features(conn->banner);
             }
             free(data);
             if (key_loaded) at_rsa_free(&key);
