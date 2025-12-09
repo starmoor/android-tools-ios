@@ -20,6 +20,8 @@
 
 #define A_VERSION       0x01000001u
 #define ADB_MAX_PAYLOAD (256u * 1024u)
+/* Initial receive window advertised to device when delayed_ack is negotiated (4 MB). */
+#define ADB_DELAYED_ACK_BYTES (4u * 1024u * 1024u)
 
 #define ADB_AUTH_TOKEN        1u
 #define ADB_AUTH_SIGNATURE    2u
@@ -47,6 +49,25 @@ typedef enum {
     ADB_TRANSPORT_TCP = 1,
 } adb_transport_type_t;
 
+typedef struct adb_rx_chunk {
+    uint8_t             *data;
+    size_t               len;
+    struct adb_rx_chunk *next;
+} adb_rx_chunk_t;
+
+typedef struct adb_stream {
+    uint32_t        local_id;
+    uint32_t        remote_id;
+    bool            open;
+    int             open_state; /* 0=pending, 1=open, -2=refused */
+    bool            eof;
+    bool            delayed_ack;
+    int64_t         available_send_bytes;
+    bool            can_write;
+    adb_rx_chunk_t *rx_head;
+    adb_rx_chunk_t *rx_tail;
+} adb_stream_t;
+
 typedef struct {
     adb_transport_type_t type;
     at_usb_dev_t         usb;
@@ -58,16 +79,15 @@ typedef struct {
     char                 serial[128];
     char                 banner[512];
     pthread_mutex_t      write_mu;
+    pthread_mutex_t      rx_mu;
+    pthread_cond_t       rx_cv;
+    adb_stream_t        *active_stream;
+    pthread_t            reader_th;
+    bool                 reader_running;
+    volatile bool        stopping;
+    int                  reader_err;
     bool                 connected;
 } adb_conn_t;
-
-typedef struct {
-    uint32_t local_id;
-    uint32_t remote_id;
-    bool     open;
-    uint8_t *rx_buf;
-    size_t   rx_len;
-} adb_stream_t;
 
 int  adb_connect_usb(at_usb_ctx_t *u, const char *serial, bool auto_host,
                      bool quiet, adb_conn_t *conn, char *err_buf, size_t err_cap);

@@ -14,6 +14,48 @@
 #define SYNC_DATA_MAX     65536u
 #define SIDELOAD_BLK_SIZE 65536u
 
+typedef struct __attribute__((packed)) {
+    char     id[4];
+    uint32_t error;
+    uint64_t dev;
+    uint64_t ino;
+    uint32_t mode;
+    uint32_t nlink;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t size;
+    int64_t  atime;
+    int64_t  mtime;
+    int64_t  ctime;
+} sync_stat_v2_t;
+
+typedef struct __attribute__((packed)) {
+    char     id[4];
+    uint32_t error;
+    uint64_t dev;
+    uint64_t ino;
+    uint32_t mode;
+    uint32_t nlink;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t size;
+    int64_t  atime;
+    int64_t  mtime;
+    int64_t  ctime;
+    uint32_t namelen;
+} sync_dent_v2_t;
+
+typedef struct __attribute__((packed)) {
+    char     id[4];
+    uint32_t mode;
+    uint32_t flags;
+} sync_send_v2_setup_t;
+
+typedef struct __attribute__((packed)) {
+    char     id[4];
+    uint32_t flags;
+} sync_recv_v2_setup_t;
+
 typedef struct {
     adb_conn_t  *conn;
     adb_stream_t st;
@@ -78,15 +120,30 @@ static int sync_send_req(sync_ctx_t *sc, const char id[4], const void *data, uin
 }
 
 static bool sync_stat_remote(sync_ctx_t *sc, const char *path,
-                             uint32_t *mode, uint32_t *size, uint32_t *mtime) {
+                             uint32_t *mode, uint64_t *size, int64_t *mtime) {
+    if (sc->conn->features & ADB_FEAT_STAT_V2) {
+        if (sync_send_req(sc, "STA2", path, (uint32_t)strlen(path)) != 0) return false;
+        sync_stat_v2_t st2;
+        if (sync_read_exact(sc, &st2, sizeof(st2)) != 0) return false;
+        if (memcmp(st2.id, "STA2", 4) != 0 || st2.error != 0) return false;
+        *mode = st2.mode;
+        *size = st2.size;
+        *mtime = st2.mtime;
+        return true;
+    }
+
     if (sync_send_req(sc, "STAT", path, (uint32_t)strlen(path)) != 0) return false;
     uint8_t resp[16];
     if (sync_read_exact(sc, resp, sizeof(resp)) != 0) return false;
     if (memcmp(resp, "STAT", 4) != 0) return false;
-    memcpy(mode, resp + 4, 4);
-    memcpy(size, resp + 8, 4);
-    memcpy(mtime, resp + 12, 4);
-    return (*mode != 0 || *size != 0 || *mtime != 0);
+    uint32_t m = 0, s = 0, t = 0;
+    memcpy(&m, resp + 4, 4);
+    memcpy(&s, resp + 8, 4);
+    memcpy(&t, resp + 12, 4);
+    *mode = m;
+    *size = s;
+    *mtime = (int64_t)t;
+    return (m != 0 || s != 0 || t != 0);
 }
 
 static double now_sec(void) {
@@ -243,15 +300,32 @@ static int sync_push_file(sync_ctx_t *sc, const char *local_file, const char *re
         return 1;
     }
 
-    char send_spec[PATH_MAX + 32];
     uint32_t perms = (uint32_t)(st->st_mode & 07777);
     if (perms == 0) perms = 0644;
-    snprintf(send_spec, sizeof(send_spec), "%s,%u", remote_file, perms);
 
-    if (sync_send_req(sc, "SEND", send_spec, (uint32_t)strlen(send_spec)) != 0) {
-        fprintf(stderr, "adb: SEND failed for '%s'\n", remote_file);
-        fclose(fp);
-        return 1;
+    if (sc->conn->features & ADB_FEAT_SENDRECV_V2) {
+        if (sync_send_req(sc, "SND2", remote_file, (uint32_t)strlen(remote_file)) != 0) {
+            fprintf(stderr, "adb: SND2 path failed for '%s'\n", remote_file);
+            fclose(fp);
+            return 1;
+        }
+        sync_send_v2_setup_t setup;
+        memcpy(setup.id, "SND2", 4);
+        setup.mode = perms;
+        setup.flags = 0; /* uncompressed */
+        if (adb_stream_write(sc->conn, &sc->st, &setup, sizeof(setup), 15000) != 0) {
+            fprintf(stderr, "adb: SND2 setup failed for '%s'\n", remote_file);
+            fclose(fp);
+            return 1;
+        }
+    } else {
+        char send_spec[PATH_MAX + 32];
+        snprintf(send_spec, sizeof(send_spec), "%s,%u", remote_file, perms);
+        if (sync_send_req(sc, "SEND", send_spec, (uint32_t)strlen(send_spec)) != 0) {
+            fprintf(stderr, "adb: SEND failed for '%s'\n", remote_file);
+            fclose(fp);
+            return 1;
+        }
     }
 
     int rc = 0;
@@ -369,7 +443,9 @@ int adb_sync_push(adb_conn_t *conn, const char *local_path, const char *remote_p
     strip_trailing_slashes(clean_remote);
 
     char final_remote[PATH_MAX];
-    uint32_t rmode = 0, rsize = 0, rmtime = 0;
+    uint32_t rmode = 0;
+    uint64_t rsize = 0;
+    int64_t rmtime = 0;
     bool remote_exists = sync_stat_remote(&sc, clean_remote, &rmode, &rsize, &rmtime);
 
     if (remote_exists && S_ISDIR(rmode)) {
@@ -423,9 +499,23 @@ int adb_sync_push(adb_conn_t *conn, const char *local_path, const char *remote_p
 
 static int sync_pull_file(sync_ctx_t *sc, const char *remote_file, const char *local_file,
                           uint8_t *buf, uint64_t *total_bytes, uint64_t *file_count) {
-    if (sync_send_req(sc, "RECV", remote_file, (uint32_t)strlen(remote_file)) != 0) {
-        fprintf(stderr, "adb: RECV failed for '%s'\n", remote_file);
-        return 1;
+    if (sc->conn->features & ADB_FEAT_SENDRECV_V2) {
+        if (sync_send_req(sc, "RCV2", remote_file, (uint32_t)strlen(remote_file)) != 0) {
+            fprintf(stderr, "adb: RCV2 path failed for '%s'\n", remote_file);
+            return 1;
+        }
+        sync_recv_v2_setup_t setup;
+        memcpy(setup.id, "RCV2", 4);
+        setup.flags = 0; /* uncompressed */
+        if (adb_stream_write(sc->conn, &sc->st, &setup, sizeof(setup), 15000) != 0) {
+            fprintf(stderr, "adb: RCV2 setup failed for '%s'\n", remote_file);
+            return 1;
+        }
+    } else {
+        if (sync_send_req(sc, "RECV", remote_file, (uint32_t)strlen(remote_file)) != 0) {
+            fprintf(stderr, "adb: RECV failed for '%s'\n", remote_file);
+            return 1;
+        }
     }
 
     FILE *fp = NULL;
@@ -505,24 +595,33 @@ static int sync_pull_dir(sync_ctx_t *sc, const char *remote_dir, const char *loc
         return 1;
     }
 
-    if (sync_send_req(sc, "LIST", remote_dir, (uint32_t)strlen(remote_dir)) != 0) {
-        fprintf(stderr, "adb: LIST failed for '%s'\n", remote_dir);
+    bool use_ls_v2 = (sc->conn->features & ADB_FEAT_LS_V2) != 0;
+    if (sync_send_req(sc, use_ls_v2 ? "LIS2" : "LIST", remote_dir, (uint32_t)strlen(remote_dir)) != 0) {
+        fprintf(stderr, "adb: %s failed for '%s'\n", use_ls_v2 ? "LIS2" : "LIST", remote_dir);
         return 1;
     }
 
-    /* Drain all DENT entries before issuing nested LIST/RECV on the same sync stream */
+    /* Drain all DENT/DNT2 entries before issuing nested LIST/RECV on the same sync stream */
     dent_item_t *items = NULL;
     size_t count = 0, cap = 0;
 
     for (;;) {
-        uint8_t hdr[20];
-        if (sync_read_exact(sc, hdr, 20) != 0) break;
-        if (memcmp(hdr, "DONE", 4) == 0) break;
-        if (memcmp(hdr, "DENT", 4) != 0) break;
-
         uint32_t mode = 0, namelen = 0;
-        memcpy(&mode, hdr + 4, 4);
-        memcpy(&namelen, hdr + 16, 4);
+        if (use_ls_v2) {
+            sync_dent_v2_t d2;
+            if (sync_read_exact(sc, &d2, sizeof(d2)) != 0) break;
+            if (memcmp(d2.id, "DONE", 4) == 0) break;
+            if (memcmp(d2.id, "DNT2", 4) != 0) break;
+            mode = d2.mode;
+            namelen = d2.namelen;
+        } else {
+            uint8_t hdr[20];
+            if (sync_read_exact(sc, hdr, 20) != 0) break;
+            if (memcmp(hdr, "DONE", 4) == 0) break;
+            if (memcmp(hdr, "DENT", 4) != 0) break;
+            memcpy(&mode, hdr + 4, 4);
+            memcpy(&namelen, hdr + 16, 4);
+        }
 
         char *name = (char *)malloc(namelen + 1);
         if (!name) break;
@@ -586,7 +685,9 @@ int adb_sync_pull(adb_conn_t *conn, const char *remote_path, const char *local_p
     snprintf(clean_remote, sizeof(clean_remote), "%s", remote_path);
     strip_trailing_slashes(clean_remote);
 
-    uint32_t rmode = 0, rsize = 0, rmtime = 0;
+    uint32_t rmode = 0;
+    uint64_t rsize = 0;
+    int64_t rmtime = 0;
     bool is_remote_dir = false;
     if (sync_stat_remote(&sc, clean_remote, &rmode, &rsize, &rmtime)) {
         is_remote_dir = S_ISDIR(rmode);
@@ -652,23 +753,39 @@ int adb_sync_ls(adb_conn_t *conn, const char *remote_path) {
     sync_ctx_t sc;
     if (sync_open(conn, &sc) != 0) return 1;
 
-    if (sync_send_req(&sc, "LIST", remote_path, (uint32_t)strlen(remote_path)) != 0) {
-        fprintf(stderr, "adb: LIST failed\n");
+    bool use_ls_v2 = (conn->features & ADB_FEAT_LS_V2) != 0;
+    if (sync_send_req(&sc, use_ls_v2 ? "LIS2" : "LIST", remote_path, (uint32_t)strlen(remote_path)) != 0) {
+        fprintf(stderr, "adb: %s failed\n", use_ls_v2 ? "LIS2" : "LIST");
         sync_close(&sc);
         return 1;
     }
 
     for (;;) {
-        uint8_t hdr[20];
-        if (sync_read_exact(&sc, hdr, 20) != 0) break;
-        if (memcmp(hdr, "DONE", 4) == 0) break;
-        if (memcmp(hdr, "DENT", 4) != 0) break;
-
-        uint32_t mode = 0, size = 0, mtime = 0, namelen = 0;
-        memcpy(&mode, hdr + 4, 4);
-        memcpy(&size, hdr + 8, 4);
-        memcpy(&mtime, hdr + 12, 4);
-        memcpy(&namelen, hdr + 16, 4);
+        uint32_t mode = 0, namelen = 0;
+        uint64_t size = 0;
+        int64_t mtime = 0;
+        if (use_ls_v2) {
+            sync_dent_v2_t d2;
+            if (sync_read_exact(&sc, &d2, sizeof(d2)) != 0) break;
+            if (memcmp(d2.id, "DONE", 4) == 0) break;
+            if (memcmp(d2.id, "DNT2", 4) != 0) break;
+            mode = d2.mode;
+            size = d2.size;
+            mtime = d2.mtime;
+            namelen = d2.namelen;
+        } else {
+            uint8_t hdr[20];
+            if (sync_read_exact(&sc, hdr, 20) != 0) break;
+            if (memcmp(hdr, "DONE", 4) == 0) break;
+            if (memcmp(hdr, "DENT", 4) != 0) break;
+            uint32_t s32 = 0, t32 = 0;
+            memcpy(&mode, hdr + 4, 4);
+            memcpy(&s32, hdr + 8, 4);
+            memcpy(&t32, hdr + 12, 4);
+            memcpy(&namelen, hdr + 16, 4);
+            size = s32;
+            mtime = (int64_t)t32;
+        }
 
         char *name = (char *)malloc(namelen + 1);
         if (!name) break;
@@ -677,7 +794,8 @@ int adb_sync_ls(adb_conn_t *conn, const char *remote_path) {
             break;
         }
         name[namelen] = '\0';
-        printf("%08x %08x %08x %s\n", mode, size, mtime, name);
+        printf("%08x %08llx %08llx %s\n", mode,
+               (unsigned long long)size, (unsigned long long)mtime, name);
         free(name);
     }
 

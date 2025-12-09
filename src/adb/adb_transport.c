@@ -163,7 +163,7 @@ static uint32_t parse_peer_features(const char *banner) {
 }
 
 static int adb_handshake(adb_conn_t *conn, bool quiet, char *err_buf, size_t err_cap) {
-    const char *host_banner = "host::features=cmd,stat_v2,shell_v2";
+    const char *host_banner = "host::features=cmd,stat_v2,ls_v2,shell_v2,sendrecv_v2,delayed_ack";
     if (adb_send_msg(conn, A_CNXN, A_VERSION, ADB_MAX_PAYLOAD,
                      host_banner, (uint32_t)(strlen(host_banner) + 1), 5000) != 0) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "failed to send CNXN");
@@ -265,6 +265,128 @@ static int adb_handshake(adb_conn_t *conn, bool quiet, char *err_buf, size_t err
     return -1;
 }
 
+static void make_deadline(struct timespec *ts, unsigned int timeout_ms) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    uint64_t ns = (uint64_t)tv.tv_usec * 1000ull + (uint64_t)timeout_ms * 1000000ull;
+    ts->tv_sec = tv.tv_sec + (time_t)(ns / 1000000000ull);
+    ts->tv_nsec = (long)(ns % 1000000000ull);
+}
+
+static void *adb_reader_thread(void *arg) {
+    adb_conn_t *conn = (adb_conn_t *)arg;
+    while (!conn->stopping) {
+        adb_msg_t msg;
+        uint8_t *data = NULL;
+        int rc = adb_recv_msg(conn, &msg, &data, 100);
+        if (rc == IUH_LIBUSB_ERROR_TIMEOUT) {
+            free(data);
+            continue;
+        }
+        if (rc != 0) {
+            free(data);
+            pthread_mutex_lock(&conn->rx_mu);
+            conn->reader_err = rc;
+            pthread_cond_broadcast(&conn->rx_cv);
+            pthread_mutex_unlock(&conn->rx_mu);
+            break;
+        }
+
+        pthread_mutex_lock(&conn->rx_mu);
+        adb_stream_t *st = conn->active_stream;
+        if (!st || msg.arg1 != st->local_id) {
+            pthread_mutex_unlock(&conn->rx_mu);
+            free(data);
+            continue;
+        }
+
+        if (msg.command == A_OKAY) {
+            if (st->open_state == 0) {
+                st->remote_id = msg.arg0;
+                st->open_state = 1;
+                st->open = true;
+                if (st->delayed_ack && data && msg.data_length == 4) {
+                    int32_t init_ack = 0;
+                    memcpy(&init_ack, data, 4);
+                    st->available_send_bytes = init_ack;
+                } else {
+                    st->delayed_ack = false;
+                    st->can_write = true;
+                }
+            } else {
+                if (st->delayed_ack) {
+                    if (data && msg.data_length == 4) {
+                        int32_t acked = 0;
+                        memcpy(&acked, data, 4);
+                        st->available_send_bytes += acked;
+                    }
+                } else {
+                    st->can_write = true;
+                }
+            }
+            free(data);
+            pthread_cond_broadcast(&conn->rx_cv);
+            pthread_mutex_unlock(&conn->rx_mu);
+        } else if (msg.command == A_WRTE) {
+            uint32_t lid = st->local_id;
+            uint32_t rid = st->remote_id;
+            bool dack = st->delayed_ack;
+            uint32_t dlen = msg.data_length;
+
+            if (data && dlen > 0) {
+                adb_rx_chunk_t *node = (adb_rx_chunk_t *)malloc(sizeof(*node));
+                if (node) {
+                    node->data = data;
+                    node->len = dlen;
+                    node->next = NULL;
+                    if (st->rx_tail) st->rx_tail->next = node;
+                    else             st->rx_head = node;
+                    st->rx_tail = node;
+                } else {
+                    free(data);
+                }
+            } else {
+                free(data);
+            }
+            pthread_cond_broadcast(&conn->rx_cv);
+            pthread_mutex_unlock(&conn->rx_mu);
+
+            if (dack) {
+                int32_t ack = (int32_t)dlen;
+                adb_send_msg(conn, A_OKAY, lid, rid, &ack, 4, 5000);
+            } else {
+                adb_send_msg(conn, A_OKAY, lid, rid, NULL, 0, 5000);
+            }
+        } else if (msg.command == A_CLSE) {
+            bool was_open = (st->open_state == 1);
+            uint32_t lid = st->local_id;
+            uint32_t rid = st->remote_id;
+            if (st->open_state == 0) st->open_state = -2;
+            st->eof = true;
+            st->open = false;
+            free(data);
+            pthread_cond_broadcast(&conn->rx_cv);
+            pthread_mutex_unlock(&conn->rx_mu);
+
+            if (was_open) {
+                adb_send_msg(conn, A_CLSE, lid, rid, NULL, 0, 2000);
+            }
+        } else {
+            free(data);
+            pthread_mutex_unlock(&conn->rx_mu);
+        }
+    }
+    return NULL;
+}
+
+static void start_reader_thread(adb_conn_t *conn) {
+    conn->stopping = false;
+    conn->reader_err = 0;
+    if (pthread_create(&conn->reader_th, NULL, adb_reader_thread, conn) == 0) {
+        conn->reader_running = true;
+    }
+}
+
 int adb_connect_usb(at_usb_ctx_t *u, const char *serial, bool auto_host,
                     bool quiet, adb_conn_t *conn, char *err_buf, size_t err_cap) {
     memset(conn, 0, sizeof(*conn));
@@ -273,9 +395,13 @@ int adb_connect_usb(at_usb_ctx_t *u, const char *serial, bool auto_host,
     conn->max_payload = 4096;
     conn->next_local_id = 1;
     pthread_mutex_init(&conn->write_mu, NULL);
+    pthread_mutex_init(&conn->rx_mu, NULL);
+    pthread_cond_init(&conn->rx_cv, NULL);
 
     if (at_usb_open(u, AT_USB_PROTO_ADB, serial, auto_host, quiet,
                     &conn->usb, err_buf, err_cap) != 0) {
+        pthread_cond_destroy(&conn->rx_cv);
+        pthread_mutex_destroy(&conn->rx_mu);
         pthread_mutex_destroy(&conn->write_mu);
         return -1;
     }
@@ -283,9 +409,12 @@ int adb_connect_usb(at_usb_ctx_t *u, const char *serial, bool auto_host,
 
     if (adb_handshake(conn, quiet, err_buf, err_cap) != 0) {
         at_usb_close(&conn->usb);
+        pthread_cond_destroy(&conn->rx_cv);
+        pthread_mutex_destroy(&conn->rx_mu);
         pthread_mutex_destroy(&conn->write_mu);
         return -1;
     }
+    start_reader_thread(conn);
     return 0;
 }
 
@@ -297,6 +426,8 @@ int adb_connect_tcp(const char *host_port, bool quiet, adb_conn_t *conn,
     conn->max_payload = 4096;
     conn->next_local_id = 1;
     pthread_mutex_init(&conn->write_mu, NULL);
+    pthread_mutex_init(&conn->rx_mu, NULL);
+    pthread_cond_init(&conn->rx_cv, NULL);
 
     char host[256] = {0};
     char port[16] = "5555";
@@ -318,6 +449,8 @@ int adb_connect_tcp(const char *host_port, bool quiet, adb_conn_t *conn,
     int gai = getaddrinfo(host, port, &hints, &res);
     if (gai != 0 || !res) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "resolve %s:%s failed: %s", host, port, gai_strerror(gai));
+        pthread_cond_destroy(&conn->rx_cv);
+        pthread_mutex_destroy(&conn->rx_mu);
         pthread_mutex_destroy(&conn->write_mu);
         return -1;
     }
@@ -333,6 +466,8 @@ int adb_connect_tcp(const char *host_port, bool quiet, adb_conn_t *conn,
     freeaddrinfo(res);
     if (fd < 0) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "connect %s:%s failed: %s", host, port, strerror(errno));
+        pthread_cond_destroy(&conn->rx_cv);
+        pthread_mutex_destroy(&conn->rx_mu);
         pthread_mutex_destroy(&conn->write_mu);
         return -1;
     }
@@ -343,14 +478,25 @@ int adb_connect_tcp(const char *host_port, bool quiet, adb_conn_t *conn,
     if (adb_handshake(conn, quiet, err_buf, err_cap) != 0) {
         close(conn->sock_fd);
         conn->sock_fd = -1;
+        pthread_cond_destroy(&conn->rx_cv);
+        pthread_mutex_destroy(&conn->rx_mu);
         pthread_mutex_destroy(&conn->write_mu);
         return -1;
     }
+    start_reader_thread(conn);
     return 0;
 }
 
 void adb_disconnect(adb_conn_t *conn) {
     if (!conn) return;
+    conn->stopping = true;
+    if (conn->type == ADB_TRANSPORT_TCP && conn->sock_fd >= 0) {
+        shutdown(conn->sock_fd, SHUT_RDWR);
+    }
+    if (conn->reader_running) {
+        pthread_join(conn->reader_th, NULL);
+        conn->reader_running = false;
+    }
     if (conn->type == ADB_TRANSPORT_USB) {
         at_usb_close(&conn->usb);
     } else if (conn->sock_fd >= 0) {
@@ -358,6 +504,8 @@ void adb_disconnect(adb_conn_t *conn) {
         conn->sock_fd = -1;
     }
     if (conn->connected) {
+        pthread_cond_destroy(&conn->rx_cv);
+        pthread_mutex_destroy(&conn->rx_mu);
         pthread_mutex_destroy(&conn->write_mu);
     }
     conn->connected = false;
@@ -367,28 +515,37 @@ int adb_stream_open(adb_conn_t *conn, const char *dest, adb_stream_t *st,
                     unsigned int timeout_ms) {
     memset(st, 0, sizeof(*st));
     st->local_id = conn->next_local_id++;
+    st->delayed_ack = (conn->features & ADB_FEAT_DELAYED_ACK) != 0;
 
-    if (adb_send_msg(conn, A_OPEN, st->local_id, 0,
+    pthread_mutex_lock(&conn->rx_mu);
+    conn->active_stream = st;
+    pthread_mutex_unlock(&conn->rx_mu);
+
+    uint32_t arg1 = st->delayed_ack ? ADB_DELAYED_ACK_BYTES : 0u;
+    if (adb_send_msg(conn, A_OPEN, st->local_id, arg1,
                      dest, (uint32_t)(strlen(dest) + 1), timeout_ms) != 0) {
+        pthread_mutex_lock(&conn->rx_mu);
+        if (conn->active_stream == st) conn->active_stream = NULL;
+        pthread_mutex_unlock(&conn->rx_mu);
         return -1;
     }
 
-    for (int tries = 0; tries < 64; tries++) {
-        adb_msg_t msg;
-        uint8_t *data = NULL;
-        int rc = adb_recv_msg(conn, &msg, &data, timeout_ms);
-        free(data);
-        if (rc != 0) return -1;
+    struct timespec ts;
+    make_deadline(&ts, timeout_ms > 0 ? timeout_ms : 10000);
 
-        if (msg.command == A_OKAY && msg.arg1 == st->local_id) {
-            st->remote_id = msg.arg0;
-            st->open = true;
-            return 0;
-        }
-        if (msg.command == A_CLSE && msg.arg1 == st->local_id) {
-            return -2; /* Service refused */
-        }
+    pthread_mutex_lock(&conn->rx_mu);
+    while (st->open_state == 0 && conn->reader_err == 0 && !conn->stopping) {
+        int wr = pthread_cond_timedwait(&conn->rx_cv, &conn->rx_mu, &ts);
+        if (wr == ETIMEDOUT) break;
     }
+    int state = st->open_state;
+    if (state != 1) {
+        if (conn->active_stream == st) conn->active_stream = NULL;
+    }
+    pthread_mutex_unlock(&conn->rx_mu);
+
+    if (state == 1) return 0;
+    if (state == -2) return -2; /* Service refused */
     return -1;
 }
 
@@ -397,45 +554,48 @@ int adb_stream_write(adb_conn_t *conn, adb_stream_t *st, const void *buf,
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len) {
-        uint32_t chunk = (uint32_t)((len - sent > conn->max_payload)
-                                        ? conn->max_payload
-                                        : (len - sent));
-        if (adb_send_msg(conn, A_WRTE, st->local_id, st->remote_id,
-                         p + sent, chunk, timeout_ms) != 0) {
+        struct timespec ts;
+        if (timeout_ms > 0) make_deadline(&ts, timeout_ms);
+
+        pthread_mutex_lock(&conn->rx_mu);
+        while (st->open && conn->reader_err == 0 && !conn->stopping) {
+            if (st->delayed_ack) {
+                if (st->available_send_bytes > 0) break;
+            } else {
+                if (st->can_write) break;
+            }
+            if (timeout_ms > 0) {
+                int wr = pthread_cond_timedwait(&conn->rx_cv, &conn->rx_mu, &ts);
+                if (wr == ETIMEDOUT) {
+                    pthread_mutex_unlock(&conn->rx_mu);
+                    return IUH_LIBUSB_ERROR_TIMEOUT;
+                }
+            } else {
+                pthread_cond_wait(&conn->rx_cv, &conn->rx_mu);
+            }
+        }
+        if (!st->open || conn->reader_err != 0 || conn->stopping) {
+            pthread_mutex_unlock(&conn->rx_mu);
             return -1;
         }
-        /* Wait for A_OKAY flow-control ack; buffer any interleaved A_WRTE */
-        for (;;) {
-            adb_msg_t msg;
-            uint8_t *data = NULL;
-            int rc = adb_recv_msg(conn, &msg, &data, timeout_ms);
-            if (rc != 0) {
-                free(data);
-                return -1;
-            }
-            if (msg.command == A_OKAY && msg.arg1 == st->local_id) {
-                free(data);
-                break;
-            }
-            if (msg.command == A_WRTE && msg.arg1 == st->local_id) {
-                adb_send_msg(conn, A_OKAY, st->local_id, st->remote_id, NULL, 0, 5000);
-                if (data && msg.data_length > 0) {
-                    uint8_t *nbuf = (uint8_t *)realloc(st->rx_buf, st->rx_len + msg.data_length);
-                    if (nbuf) {
-                        memcpy(nbuf + st->rx_len, data, msg.data_length);
-                        st->rx_buf = nbuf;
-                        st->rx_len += msg.data_length;
-                    }
-                }
-                free(data);
-                continue;
-            }
-            if (msg.command == A_CLSE && msg.arg1 == st->local_id) {
-                free(data);
-                st->open = false;
-                return -1;
-            }
-            free(data);
+
+        size_t rem = len - sent;
+        size_t max_chunk = conn->max_payload;
+        if (st->delayed_ack && (int64_t)max_chunk > st->available_send_bytes) {
+            max_chunk = (size_t)st->available_send_bytes;
+        }
+        uint32_t chunk = (uint32_t)(rem > max_chunk ? max_chunk : rem);
+        if (st->delayed_ack) {
+            st->available_send_bytes -= (int64_t)chunk;
+        } else {
+            st->can_write = false;
+        }
+        uint32_t lid = st->local_id;
+        uint32_t rid = st->remote_id;
+        pthread_mutex_unlock(&conn->rx_mu);
+
+        if (adb_send_msg(conn, A_WRTE, lid, rid, p + sent, chunk, timeout_ms) != 0) {
+            return -1;
         }
         sent += chunk;
     }
@@ -445,46 +605,65 @@ int adb_stream_write(adb_conn_t *conn, adb_stream_t *st, const void *buf,
 int adb_stream_read(adb_conn_t *conn, adb_stream_t *st, uint8_t **out_data,
                     unsigned int timeout_ms) {
     *out_data = NULL;
-    if (st->rx_buf && st->rx_len > 0) {
-        *out_data = st->rx_buf;
-        int n = (int)st->rx_len;
-        st->rx_buf = NULL;
-        st->rx_len = 0;
+    struct timespec ts;
+    if (timeout_ms > 0) make_deadline(&ts, timeout_ms);
+
+    pthread_mutex_lock(&conn->rx_mu);
+    while (!st->rx_head && !st->eof && conn->reader_err == 0 && !conn->stopping) {
+        if (timeout_ms > 0) {
+            int wr = pthread_cond_timedwait(&conn->rx_cv, &conn->rx_mu, &ts);
+            if (wr == ETIMEDOUT) {
+                pthread_mutex_unlock(&conn->rx_mu);
+                return IUH_LIBUSB_ERROR_TIMEOUT;
+            }
+        } else {
+            pthread_cond_wait(&conn->rx_cv, &conn->rx_mu);
+        }
+    }
+
+    if (st->rx_head) {
+        adb_rx_chunk_t *node = st->rx_head;
+        st->rx_head = node->next;
+        if (!st->rx_head) st->rx_tail = NULL;
+        pthread_mutex_unlock(&conn->rx_mu);
+
+        *out_data = node->data;
+        int n = (int)node->len;
+        free(node);
         return n;
     }
-    for (;;) {
-        adb_msg_t msg;
-        uint8_t *data = NULL;
-        int rc = adb_recv_msg(conn, &msg, &data, timeout_ms);
-        if (rc != 0) {
-            free(data);
-            return rc;
-        }
-        if (msg.arg1 != st->local_id) {
-            free(data);
-            continue;
-        }
-        if (msg.command == A_WRTE) {
-            adb_send_msg(conn, A_OKAY, st->local_id, st->remote_id, NULL, 0, 5000);
-            *out_data = data;
-            return (int)msg.data_length;
-        }
-        if (msg.command == A_CLSE) {
-            free(data);
-            st->open = false;
-            adb_send_msg(conn, A_CLSE, st->local_id, st->remote_id, NULL, 0, 2000);
-            return 0;
-        }
-        free(data);
-    }
+
+    bool eof = st->eof;
+    int err = conn->reader_err;
+    pthread_mutex_unlock(&conn->rx_mu);
+
+    if (eof) return 0;
+    return err != 0 ? err : -1;
 }
 
 void adb_stream_close(adb_conn_t *conn, adb_stream_t *st) {
     if (!conn || !st) return;
-    free(st->rx_buf);
-    st->rx_buf = NULL;
-    st->rx_len = 0;
-    if (!st->open) return;
-    adb_send_msg(conn, A_CLSE, st->local_id, st->remote_id, NULL, 0, 2000);
+    pthread_mutex_lock(&conn->rx_mu);
+    if (conn->active_stream == st) {
+        conn->active_stream = NULL;
+    }
+    adb_rx_chunk_t *node = st->rx_head;
+    st->rx_head = st->rx_tail = NULL;
+    bool was_open = st->open;
+    uint32_t lid = st->local_id;
+    uint32_t rid = st->remote_id;
     st->open = false;
+    pthread_cond_broadcast(&conn->rx_cv);
+    pthread_mutex_unlock(&conn->rx_mu);
+
+    while (node) {
+        adb_rx_chunk_t *next = node->next;
+        free(node->data);
+        free(node);
+        node = next;
+    }
+
+    if (was_open) {
+        adb_send_msg(conn, A_CLSE, lid, rid, NULL, 0, 2000);
+    }
 }

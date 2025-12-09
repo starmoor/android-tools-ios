@@ -138,72 +138,38 @@ typedef struct {
     volatile sig_atomic_t *stop_flag;
     bool                   v2;
     shell_v2_parser_t      parser;
-    pthread_mutex_t        mu;
-    pthread_cond_t         cv;
-    bool                   can_write;
-    bool                   closed;
+    volatile bool          closed;
 } shell_io_t;
 
 static void *shell_reader_thread(void *arg) {
     shell_io_t *io = (shell_io_t *)arg;
     while (!(*io->stop_flag)) {
-        adb_msg_t msg;
         uint8_t *data = NULL;
-        int rc = adb_recv_msg(io->conn, &msg, &data, 250);
-        if (rc == IUH_LIBUSB_ERROR_TIMEOUT) continue;
-        if (rc != 0) {
-            free(data);
-            break;
-        }
-        if (msg.arg1 != io->st->local_id) {
+        int n = adb_stream_read(io->conn, io->st, &data, 200);
+        if (n == IUH_LIBUSB_ERROR_TIMEOUT) {
             free(data);
             continue;
         }
-        if (msg.command == A_WRTE) {
-            if (data && msg.data_length > 0) {
-                if (io->v2) {
-                    shell_v2_feed(&io->parser, data, msg.data_length);
-                } else {
-                    write_all_fd(STDOUT_FILENO, data, msg.data_length);
-                }
-            }
+        if (n <= 0) {
             free(data);
-            adb_send_msg(io->conn, A_OKAY, io->st->local_id, io->st->remote_id, NULL, 0, 5000);
-        } else if (msg.command == A_OKAY) {
-            free(data);
-            pthread_mutex_lock(&io->mu);
-            io->can_write = true;
-            pthread_cond_signal(&io->cv);
-            pthread_mutex_unlock(&io->mu);
-        } else if (msg.command == A_CLSE) {
-            free(data);
-            adb_send_msg(io->conn, A_CLSE, io->st->local_id, io->st->remote_id, NULL, 0, 2000);
             break;
-        } else {
-            free(data);
         }
+        if (data && n > 0) {
+            if (io->v2) {
+                shell_v2_feed(&io->parser, data, (size_t)n);
+            } else {
+                write_all_fd(STDOUT_FILENO, data, (size_t)n);
+            }
+        }
+        free(data);
     }
-    pthread_mutex_lock(&io->mu);
     io->closed = true;
-    io->can_write = true;
-    pthread_cond_broadcast(&io->cv);
-    pthread_mutex_unlock(&io->mu);
     return NULL;
 }
 
 static int shell_io_send_raw(shell_io_t *io, const void *buf, uint32_t len) {
-    pthread_mutex_lock(&io->mu);
-    while (!io->can_write && !io->closed && !(*io->stop_flag)) {
-        pthread_cond_wait(&io->cv, &io->mu);
-    }
-    if (io->closed || *io->stop_flag) {
-        pthread_mutex_unlock(&io->mu);
-        return -1;
-    }
-    io->can_write = false;
-    pthread_mutex_unlock(&io->mu);
-
-    return adb_send_msg(io->conn, A_WRTE, io->st->local_id, io->st->remote_id, buf, len, 5000);
+    if (io->closed || *io->stop_flag) return -1;
+    return adb_stream_write(io->conn, io->st, buf, len, 5000);
 }
 
 static int shell_io_send_v2(shell_io_t *io, uint8_t id, const void *data, uint32_t len) {
@@ -302,9 +268,6 @@ int adb_shell_interactive(adb_conn_t *conn, volatile sig_atomic_t *stop_flag) {
     io.st = &st;
     io.stop_flag = stop_flag;
     io.v2 = use_v2;
-    io.can_write = true;
-    pthread_mutex_init(&io.mu, NULL);
-    pthread_cond_init(&io.cv, NULL);
 
     pthread_t th;
     pthread_create(&th, NULL, shell_reader_thread, &io);
@@ -315,12 +278,7 @@ int adb_shell_interactive(adb_conn_t *conn, volatile sig_atomic_t *stop_flag) {
 
     bool stdin_closed = false;
     uint8_t buf[1024];
-    while (!(*stop_flag)) {
-        pthread_mutex_lock(&io.mu);
-        bool done = io.closed;
-        pthread_mutex_unlock(&io.mu);
-        if (done) break;
-
+    while (!(*stop_flag) && !io.closed) {
         if (use_v2 && g_winch) {
             g_winch = 0;
             send_window_size(&io);
@@ -364,8 +322,6 @@ int adb_shell_interactive(adb_conn_t *conn, volatile sig_atomic_t *stop_flag) {
     adb_stream_close(conn, &st);
     *stop_flag = 1;
     pthread_join(th, NULL);
-    pthread_cond_destroy(&io.cv);
-    pthread_mutex_destroy(&io.mu);
 
     if (use_v2) {
         signal(SIGWINCH, prev_winch);
@@ -410,21 +366,13 @@ int adb_shell_exec(adb_conn_t *conn, const char *cmd, volatile sig_atomic_t *sto
         io.st = &st;
         io.stop_flag = stop_flag;
         io.v2 = true;
-        io.can_write = true;
-        pthread_mutex_init(&io.mu, NULL);
-        pthread_cond_init(&io.cv, NULL);
 
         pthread_t th;
         pthread_create(&th, NULL, shell_reader_thread, &io);
 
         bool stdin_eof = false;
         uint8_t buf[4096];
-        while (!(*stop_flag)) {
-            pthread_mutex_lock(&io.mu);
-            bool done = io.closed;
-            pthread_mutex_unlock(&io.mu);
-            if (done) break;
-
+        while (!(*stop_flag) && !io.closed) {
             if (stdin_eof) {
                 usleep(20 * 1000);
                 continue;
@@ -449,8 +397,6 @@ int adb_shell_exec(adb_conn_t *conn, const char *cmd, volatile sig_atomic_t *sto
 
         adb_stream_close(conn, &st);
         pthread_join(th, NULL);
-        pthread_cond_destroy(&io.cv);
-        pthread_mutex_destroy(&io.mu);
         return io.parser.has_exit ? io.parser.exit_code : 0;
     }
 
