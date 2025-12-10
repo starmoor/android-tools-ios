@@ -1,4 +1,5 @@
 #include "adb/adb_sync.h"
+#include "adb/adb_json.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -749,7 +750,18 @@ int adb_sync_pull(adb_conn_t *conn, const char *remote_path, const char *local_p
 
 /* --- ls --- */
 
-int adb_sync_ls(adb_conn_t *conn, const char *remote_path) {
+static const char *mode_to_type(uint32_t mode) {
+    if (S_ISDIR(mode))  return "dir";
+    if (S_ISREG(mode))  return "file";
+    if (S_ISLNK(mode))  return "link";
+    if (S_ISCHR(mode))  return "char";
+    if (S_ISBLK(mode))  return "block";
+    if (S_ISFIFO(mode)) return "fifo";
+    if (S_ISSOCK(mode)) return "sock";
+    return "other";
+}
+
+int adb_sync_ls(adb_conn_t *conn, const char *remote_path, bool json_out) {
     sync_ctx_t sc;
     if (sync_open(conn, &sc) != 0) return 1;
 
@@ -759,6 +771,9 @@ int adb_sync_ls(adb_conn_t *conn, const char *remote_path) {
         sync_close(&sc);
         return 1;
     }
+
+    if (json_out) fputc('[', stdout);
+    bool first = true;
 
     for (;;) {
         uint32_t mode = 0, namelen = 0;
@@ -794,11 +809,22 @@ int adb_sync_ls(adb_conn_t *conn, const char *remote_path) {
             break;
         }
         name[namelen] = '\0';
-        printf("%08x %08llx %08llx %s\n", mode,
-               (unsigned long long)size, (unsigned long long)mtime, name);
+        if (json_out) {
+            if (!first) fputc(',', stdout);
+            first = false;
+            fputs("{\"name\":", stdout);
+            adb_json_print_str(stdout, name);
+            fprintf(stdout, ",\"type\":\"%s\",\"mode\":%u,\"size\":%llu,\"mtime\":%lld}",
+                    mode_to_type(mode), mode,
+                    (unsigned long long)size, (long long)mtime);
+        } else {
+            printf("%08x %08llx %08llx %s\n", mode,
+                   (unsigned long long)size, (unsigned long long)mtime, name);
+        }
         free(name);
     }
 
+    if (json_out) fputs("]\n", stdout);
     sync_close(&sc);
     return 0;
 }

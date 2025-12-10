@@ -1,3 +1,4 @@
+#include "adb/adb_json.h"
 #include "adb/adb_proto.h"
 #include "adb/adb_shell.h"
 #include "adb/adb_sync.h"
@@ -31,6 +32,7 @@ static void print_usage(void) {
         "  -s <serial|host:port>   Target specific USB serial or TCP endpoint\n"
         "  -d                      USB device only\n"
         "  --no-auto-host          Do not auto-swap USB-C port to Host (DFP)\n"
+        "  --json                  Output structured JSON (query commands)\n"
         "  -q                      Suppress status messages\n"
         "  -v, --version           Print version\n"
         "  -h, --help              Show this help\n\n"
@@ -210,6 +212,7 @@ int main(int argc, char **argv) {
     bool usb_only = false;
     bool auto_host = true;
     bool quiet = false;
+    bool json_out = false;
 
     int i = 1;
     while (i < argc && argv[i][0] == '-') {
@@ -221,10 +224,16 @@ int main(int argc, char **argv) {
             /* Accepted for CLI compatibility */
         } else if (strcmp(argv[i], "--no-auto-host") == 0) {
             auto_host = false;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json_out = true;
         } else if (strcmp(argv[i], "-q") == 0) {
             quiet = true;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
-            printf("android-tools-ios adb %s\n", AT_VERSION);
+            if (json_out) {
+                printf("{\"version\":\"%s\"}\n", AT_VERSION);
+            } else {
+                printf("android-tools-ios adb %s\n", AT_VERSION);
+            }
             return 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage();
@@ -246,7 +255,11 @@ int main(int argc, char **argv) {
     char **cmd_argv = argv + i + 1;
 
     if (strcmp(cmd, "version") == 0) {
-        printf("android-tools-ios adb %s\n", AT_VERSION);
+        if (json_out) {
+            printf("{\"version\":\"%s\"}\n", AT_VERSION);
+        } else {
+            printf("android-tools-ios adb %s\n", AT_VERSION);
+        }
         return 0;
     }
     if (strcmp(cmd, "help") == 0) {
@@ -280,19 +293,33 @@ int main(int argc, char **argv) {
                 n = at_usb_list(&u, AT_USB_PROTO_ADB, list, 16);
             }
         }
-        printf("List of devices attached\n");
-        for (int k = 0; k < n; k++) {
-            if (long_fmt) {
-                printf("%-22s device usb:%u-%u vid:%04x pid:%04x",
-                       list[k].serial, list[k].bus, list[k].addr,
-                       list[k].vid, list[k].pid);
-                if (list[k].product[0]) printf(" product:%s", list[k].product);
-                printf("\n");
-            } else {
-                printf("%s\tdevice\n", list[k].serial);
+        if (json_out) {
+            fputc('[', stdout);
+            for (int k = 0; k < n; k++) {
+                if (k > 0) fputc(',', stdout);
+                fputs("{\"serial\":", stdout);
+                adb_json_print_str(stdout, list[k].serial);
+                fprintf(stdout, ",\"state\":\"device\",\"bus\":%u,\"addr\":%u,\"vid\":\"%04x\",\"pid\":\"%04x\",\"product\":",
+                        list[k].bus, list[k].addr, list[k].vid, list[k].pid);
+                adb_json_print_str(stdout, list[k].product);
+                fputc('}', stdout);
             }
+            fputs("]\n", stdout);
+        } else {
+            printf("List of devices attached\n");
+            for (int k = 0; k < n; k++) {
+                if (long_fmt) {
+                    printf("%-22s device usb:%u-%u vid:%04x pid:%04x",
+                           list[k].serial, list[k].bus, list[k].addr,
+                           list[k].vid, list[k].pid);
+                    if (list[k].product[0]) printf(" product:%s", list[k].product);
+                    printf("\n");
+                } else {
+                    printf("%s\tdevice\n", list[k].serial);
+                }
+            }
+            printf("\n");
         }
-        printf("\n");
         at_usb_exit(&u);
         return 0;
     }
@@ -327,8 +354,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "adb: %s\n", err);
             return 1;
         }
-        printf("connected to %s (%s)\n", conn.serial, conn.banner);
-        printf("Use: adb -s %s <command>\n", conn.serial);
+        if (json_out) {
+            fputs("{\"connected\":true,\"serial\":", stdout);
+            adb_json_print_str(stdout, conn.serial);
+            fputs(",\"banner\":", stdout);
+            adb_json_print_str(stdout, conn.banner);
+            fputs("}\n", stdout);
+        } else {
+            printf("connected to %s (%s)\n", conn.serial, conn.banner);
+            printf("Use: adb -s %s <command>\n", conn.serial);
+        }
         adb_disconnect(&conn);
         return 0;
     }
@@ -380,7 +415,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: adb ls <remote>\n");
             rc = 2;
         } else {
-            rc = adb_sync_ls(&conn, cmd_argv[0]);
+            rc = adb_sync_ls(&conn, cmd_argv[0], json_out);
         }
     } else if (strcmp(cmd, "install") == 0) {
         char pm_flags[256] = "";
@@ -461,14 +496,29 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "unroot") == 0) {
         rc = run_simple_service(&conn, "unroot:", true);
     } else if (strcmp(cmd, "get-state") == 0) {
+        char state[64] = "device";
         const char *colon = strchr(conn.banner, ':');
         if (colon && colon > conn.banner) {
-            printf("%.*s\n", (int)(colon - conn.banner), conn.banner);
+            size_t slen = (size_t)(colon - conn.banner);
+            if (slen >= sizeof(state)) slen = sizeof(state) - 1;
+            memcpy(state, conn.banner, slen);
+            state[slen] = '\0';
+        }
+        if (json_out) {
+            fputs("{\"state\":", stdout);
+            adb_json_print_str(stdout, state);
+            fputs("}\n", stdout);
         } else {
-            printf("device\n");
+            printf("%s\n", state);
         }
     } else if (strcmp(cmd, "get-serialno") == 0) {
-        printf("%s\n", conn.serial);
+        if (json_out) {
+            fputs("{\"serial\":", stdout);
+            adb_json_print_str(stdout, conn.serial);
+            fputs("}\n", stdout);
+        } else {
+            printf("%s\n", conn.serial);
+        }
     } else if (strcmp(cmd, "forward") == 0) {
         if (cmd_argc < 2) {
             fprintf(stderr, "Usage: adb forward tcp:<local> tcp:<remote>\n");
