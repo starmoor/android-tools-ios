@@ -31,6 +31,7 @@ ADB_SRCS := $(COMMON_USB_SRC) $(COMMON_RSA_SRC) \
             src/adb/adb_transport.c \
             src/adb/adb_shell.c \
             src/adb/adb_sync.c \
+            src/adb/adb_extra.c \
             src/adb/main.c
 
 FB_SRCS  := $(COMMON_USB_SRC) \

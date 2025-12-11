@@ -1,3 +1,4 @@
+#include "adb/adb_extra.h"
 #include "adb/adb_json.h"
 #include "adb/adb_proto.h"
 #include "adb/adb_shell.h"
@@ -55,7 +56,11 @@ static void print_usage(void) {
         "  root / unroot                 Restart adbd with/without root privileges\n"
         "  get-state / get-serialno      Print device state or serial number\n"
         "  connect <host[:port]>         Test TCP ADB connection (use -s host:port after)\n"
-        "  forward tcp:<loc> tcp:<rem>   Forward local TCP port to device (Ctrl-C stops)\n",
+        "  forward tcp:<loc> tcp:<rem>   Forward local TCP port to device (Ctrl-C stops)\n"
+        "  screenshot [out.png|-]        Capture device screen as PNG\n"
+        "  open <url>                    Open URL / deep link on device\n"
+        "  app list|launch|stop ...      List, launch, or force-stop apps\n"
+        "  ui tap|swipe|text|key|dump    Basic UI automation and hierarchy dump\n",
         AT_VERSION);
 }
 
@@ -526,6 +531,14 @@ int main(int argc, char **argv) {
         } else {
             rc = run_forward(&conn, cmd_argv[0], cmd_argv[1]);
         }
+    } else if (strcmp(cmd, "screenshot") == 0) {
+        rc = adb_cmd_screenshot(&conn, cmd_argc, cmd_argv, json_out, &g_stop);
+    } else if (strcmp(cmd, "open") == 0) {
+        rc = adb_cmd_open(&conn, cmd_argc, cmd_argv, &g_stop);
+    } else if (strcmp(cmd, "app") == 0) {
+        rc = adb_cmd_app(&conn, cmd_argc, cmd_argv, json_out, &g_stop);
+    } else if (strcmp(cmd, "ui") == 0) {
+        rc = adb_cmd_ui(&conn, cmd_argc, cmd_argv, json_out, &g_stop);
     } else {
         fprintf(stderr, "adb: unknown command '%s' (try 'adb --help')\n", cmd);
         rc = 2;
