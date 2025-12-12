@@ -15,31 +15,31 @@
 
 ## 支持命令
 
-- **`adb`**：`devices [-l]`、`wait-for-device`、`shell`（交互式 PTY / 单条命令）、`exec-out`、`push` / `pull`（支持单文件与目录递归）、`ls`、`install`、`uninstall`、`sideload`、`logcat`、`reboot`、`remount`、`tcpip`、`usb`、`root`、`unroot`、`get-state`、`get-serialno`、`connect`、`forward`
+- **`adb`**：`devices [-l]`、`wait-for-device`、`shell`（`shell_v2` 交互式 PTY / 单条命令，自动回退经典 `shell:`）、`exec-out`、`push` / `pull`（`sync` v2 + `delayed_ack`，支持单文件与目录递归）、`ls`、`install`、`install-multiple`（Split APK 流式安装）、`uninstall`、`sideload`、`logcat`、`reboot`、`remount`、`tcpip`、`usb`、`root`、`unroot`、`get-state`、`get-serialno`、`connect`、`forward`
+- **便捷命令与结构化输出**：全局 `--json`（`devices`、`ls`、`get-state`、`get-serialno`、`connect`、`app list`、`screenshot`、`ui dump`）、`screenshot [out.png|-]`、`open <url>`、`app list|launch|stop`、`ui tap|swipe|text|key|dump`
 - **`fastboot`**：`devices`、`getvar`、`flash`、`boot`、`erase`、`set_active`、`oem`、`flashing`、`reboot`、`continue`
 
-## 与官方 `adb` 的区别（防误用）
+## 与官方 `adb` 的区别
 
 本项目的 `adb` 是面向 iOS 从零实现的无守护进程精简客户端，并非官方 AOSP `adb` 的移植，行为存在以下差异：
 
 - **无常驻 `adb server`**：每次命令直连设备、退出即释放。因此**不支持多终端并发共用同一条 USB 连接**；`adb connect <host:port>` 仅用于测试连通性，后续命令需显式指定 `-s <host:port>`。
 - **端口转发为前台单连接**：`adb forward` 会阻塞在当前终端（Ctrl-C 退出），且一次仅处理一个串行连接，不支持 `forward --list` 与 `adb reverse`。
-- **协议为经典实现**：
-  - `shell` 使用传统 `shell:` 协议，暂不分离 stdout/stderr、不透传远程退出码，也不同步终端窗口尺寸变化（`SIGWINCH`）。
-  - `push`/`pull` 使用 `sync` v1，单文件受 32-bit 4 GB 上限限制，且采用停等流控（无滑动窗口与压缩传输）。
+- **协议取舍**：
+  - `shell_v2`、`sync` v2（无压缩，支持 > 4 GB 单文件与 64-bit 元数据）与 `delayed_ack` 滑动窗口流控已按设备能力自动协商（老设备自动回退经典协议）；不支持 `sync` 压缩传输（LZ4 / Zstd / Brotli）。
   - 无线调试仅支持传统明文 TCP（`adb tcpip 5555`），不支持 Android 11+ 的 `adb pair` / TLS / mDNS 自动发现。
-- **命令子集**：不支持 `install-multiple`（Split APK）、`bugreport`、`backup/restore`、`jdwp`、`emu` 等进阶命令。
+- **命令子集**：不支持 `bugreport`、`backup/restore`、`jdwp`、`emu` 等桌面进阶命令；额外提供了 `screenshot`、`open`、`app`、`ui` 与全局 `--json` 输出。
 
 ## 路线图
 
 | 状态 | 方向 / 能力 | 说明 |
 | :--- | :--- | :--- |
 | **已实现** | 有线 USB-C 自动切 Host、原生 RSA-2048 鉴权、roothide 路径兼容 | 无常驻守护进程、零重型依赖，覆盖核心 `adb` 与 `fastboot` 命令 |
-| **计划支持** | `shell_v2` 协议 | 分离 stdout/stderr、透传远程退出码、同步终端窗口缩放（`SIGWINCH`） |
-| **计划支持** | `sync` v2（无压缩）与 `delayed_ack` 流控 | 突破单文件 4 GB 上限，提升大文件 `push`/`pull` 吞吐 |
-| **计划支持** | 全局 `--json` 结构化输出 | 为 `devices`、`ls` 等查询命令提供机器可读输出，便于脚本与自动化 |
-| **计划支持** | 高层便捷命令：`screenshot` / `open` / `app` / `ui` | 封装截屏、打开链接、应用启停与列表、基础 UI 交互，减少手敲 `adb shell` |
-| **计划支持** | `install-multiple` | 支持 Split APK / 多包流式安装 |
+| **已实现** | `shell_v2` 协议 | 分离 stdout/stderr、透传远程退出码、同步终端窗口缩放（`SIGWINCH`），自动回退旧协议 |
+| **已实现** | `sync` v2（无压缩）与 `delayed_ack` 流控 | `STA2`/`LIS2`/`SND2`/`RCV2` 突破 4 GB 单文件上限，滑动窗口并发收发 |
+| **已实现** | 全局 `--json` 结构化输出 | 为 `devices`、`ls`、`get-state`、`app list` 等查询命令提供机器可读输出 |
+| **已实现** | 高层便捷命令：`screenshot` / `open` / `app` / `ui` | 封装截屏、打开链接、应用启停与列表、基础 UI 交互，减少手敲 `adb shell` |
+| **已实现** | `install-multiple` | 支持 Split APK / 多包流式会话安装 |
 | **暂不计划** | 常驻 `adb server`、Android 11+ `adb pair`/TLS/mDNS、`sync` 压缩、`backup/restore`/`emu`/`jdwp` | 保持无常驻、轻量零重型依赖定位；无线调试可插线执行 `adb tcpip 5555` |
 
 ## 环境要求
@@ -69,7 +69,8 @@ Connect an Android phone to your iPhone over a USB-C cable (or a USB-C hub) and 
 
 ## Supported Commands
 
-- **`adb`**: `devices [-l]`, `wait-for-device`, `shell` (interactive PTY or single command), `exec-out`, `push` / `pull` (files and recursive directories), `ls`, `install`, `uninstall`, `sideload`, `logcat`, `reboot`, `remount`, `tcpip`, `usb`, `root`, `unroot`, `get-state`, `get-serialno`, `connect`, `forward`
+- **`adb`**: `devices [-l]`, `wait-for-device`, `shell` (`shell_v2` interactive PTY or single command, with legacy `shell:` fallback), `exec-out`, `push` / `pull` (`sync` v2 + `delayed_ack`, files and recursive directories), `ls`, `install`, `install-multiple` (streaming Split APK install), `uninstall`, `sideload`, `logcat`, `reboot`, `remount`, `tcpip`, `usb`, `root`, `unroot`, `get-state`, `get-serialno`, `connect`, `forward`
+- **Ergonomic commands & JSON**: global `--json` (`devices`, `ls`, `get-state`, `get-serialno`, `connect`, `app list`, `screenshot`, `ui dump`), `screenshot [out.png|-]`, `open <url>`, `app list|launch|stop`, `ui tap|swipe|text|key|dump`
 - **`fastboot`**: `devices`, `getvar`, `flash`, `boot`, `erase`, `set_active`, `oem`, `flashing`, `reboot`, `continue`
 
 ## Differences from Official `adb`
@@ -78,22 +79,21 @@ This `adb` is a lightweight, daemonless clean-room C client for iOS rather than 
 
 - **No persistent `adb server`**: Each invocation connects directly to the device and exits cleanly. Concurrent access to the same USB device from multiple terminals is **not supported**. `adb connect <host:port>` only verifies reachability; pass `-s <host:port>` on subsequent commands.
 - **Foreground single-client forwarding**: `adb forward` runs in the foreground (stop with Ctrl-C) and handles one client connection at a time. `forward --list` and `adb reverse` are not supported.
-- **Classic protocol subset**:
-  - `shell` uses legacy `shell:` (no separate stdout/stderr, no remote exit code propagation, no terminal resize `SIGWINCH`).
-  - `push`/`pull` uses `sync` v1 (4 GB single-file limit, stop-and-wait flow control, no compression).
+- **Protocol scope**:
+  - `shell_v2`, uncompressed `sync` v2 (> 4 GB files & 64-bit metadata), and `delayed_ack` sliding-window flow control are negotiated automatically with fallback for older devices; `sync` compression (LZ4 / Zstd / Brotli) is not implemented.
   - Wireless debugging supports plain TCP (`adb tcpip 5555`) only — Android 11+ `adb pair` / TLS / mDNS discovery is not supported.
-- **Command subset**: Advanced commands such as `install-multiple` (split APKs), `bugreport`, `backup/restore`, `jdwp`, and `emu` are not implemented.
+- **Command subset**: Desktop commands such as `bugreport`, `backup/restore`, `jdwp`, and `emu` are not implemented. Extra convenience commands (`screenshot`, `open`, `app`, `ui`) and global `--json` output are included.
 
 ## Roadmap
 
 | Status | Feature | Notes |
 | :--- | :--- | :--- |
 | **Done** | Auto USB-C Host swap, native RSA-2048 auth, roothide path mapping | Daemonless, zero heavy dependencies, core `adb` & `fastboot` commands |
-| **Planned** | `shell_v2` protocol | Separate stdout/stderr, remote exit codes, terminal resize (`SIGWINCH`) |
-| **Planned** | `sync` v2 (uncompressed) & `delayed_ack` flow control | Remove 4 GB single-file limit and improve bulk `push`/`pull` throughput |
-| **Planned** | Global `--json` output | Machine-readable output for `devices`, `ls`, and query commands |
-| **Planned** | High-level ergonomics: `screenshot`, `open`, `app`, `ui` | One-line screenshot, URL open, app list/launch/stop, and basic UI actions |
-| **Planned** | `install-multiple` | Split APK / multi-package session installation |
+| **Done** | `shell_v2` protocol | Separate stdout/stderr, remote exit codes, terminal resize (`SIGWINCH`), legacy fallback |
+| **Done** | `sync` v2 (uncompressed) & `delayed_ack` flow control | `STA2`/`LIS2`/`SND2`/`RCV2` 64-bit metadata & sliding-window flow control |
+| **Done** | Global `--json` output | Machine-readable output for `devices`, `ls`, `get-state`, `app list`, and more |
+| **Done** | High-level ergonomics: `screenshot`, `open`, `app`, `ui` | One-line screenshot, URL open, app list/launch/stop, and basic UI actions |
+| **Done** | `install-multiple` | Split APK / multi-package streaming session installation |
 | **Won't Do** | Persistent `adb server`, Android 11+ `adb pair`/TLS/mDNS, `sync` compression, `backup/restore`/`emu`/`jdwp` | Keep the tool daemonless and lightweight; use `adb tcpip 5555` for wireless TCP |
 
 ## Requirements
@@ -124,10 +124,19 @@ adb devices -l
 adb shell
 adb shell "uname -a; getprop ro.product.model"
 
-# File transfer & APK install
+# File transfer & APK install (single or split APKs)
 adb push app.apk /data/local/tmp/
 adb pull /data/local/tmp/log.txt ./
 adb install -r app.apk
+adb install-multiple -r base.apk split_config.arm64_v8a.apk
+
+# Ergonomic commands & JSON output
+adb --json devices
+adb screenshot screen.png
+adb open https://example.com
+adb --json app list -3
+adb app launch com.android.settings
+adb ui tap 540 1200 && adb ui key home
 
 # Port forwarding & wireless TCP ADB
 adb forward tcp:8080 tcp:8080
