@@ -5,10 +5,12 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <libgen.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -410,4 +412,208 @@ int adb_cmd_ui(adb_conn_t *conn, int argc, char **argv, bool json_out,
 
     fprintf(stderr, "adb ui: unknown subcommand '%s'\n", sub);
     return 2;
+}
+
+/* --- install-multiple (Split APK streaming session install) --- */
+
+static bool pm_flag_takes_arg(const char *flag) {
+    return strcmp(flag, "-p") == 0 ||
+           strcmp(flag, "--pkg") == 0 ||
+           strcmp(flag, "--abi") == 0 ||
+           strcmp(flag, "--user") == 0 ||
+           strcmp(flag, "-i") == 0 ||
+           strcmp(flag, "--install-location") == 0;
+}
+
+static void sanitize_split_name(const char *path, int idx, char *out, size_t cap) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    const char *base = basename(tmp);
+    size_t pos = (size_t)snprintf(out, cap, "%d_", idx);
+    for (const char *p = base; *p && pos + 1 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '.' || c == '_' || c == '-') {
+            out[pos++] = (char)c;
+        } else {
+            out[pos++] = '_';
+        }
+    }
+    out[pos] = '\0';
+}
+
+static void abandon_install_session(adb_conn_t *conn, const char *session_id) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "pm install-abandon %s", session_id);
+    adb_shell_exec_capture(conn, cmd, NULL, NULL, NULL, NULL, NULL);
+}
+
+int adb_cmd_install_multiple(adb_conn_t *conn, int argc, char **argv,
+                             volatile sig_atomic_t *stop_flag) {
+    char pm_flags[512] = "";
+    size_t fpos = 0;
+
+    const char *apks[128];
+    char resolved_apks[128][PATH_MAX];
+    uint64_t apk_sizes[128];
+    int apk_count = 0;
+
+    for (int i = 0; i < argc; i++) {
+        if (argv[i][0] == '-') {
+            int n = snprintf(pm_flags + fpos, sizeof(pm_flags) - fpos, " %s", argv[i]);
+            if (n > 0 && (size_t)n < sizeof(pm_flags) - fpos) fpos += (size_t)n;
+            if (pm_flag_takes_arg(argv[i]) && i + 1 < argc) {
+                fpos = adb_shell_quote_append(pm_flags, sizeof(pm_flags), fpos, argv[++i]);
+                if (fpos >= sizeof(pm_flags)) fpos = sizeof(pm_flags) - 1;
+            }
+        } else {
+            if (apk_count >= 128) {
+                fprintf(stderr, "adb: too many APK files (max 128)\n");
+                return 2;
+            }
+            apks[apk_count++] = argv[i];
+        }
+    }
+
+    if (apk_count == 0) {
+        fprintf(stderr, "Usage: adb install-multiple [-r] [-t] [-g] [-d] [-p <pkg>] <apk1> [apk2...]\n");
+        return 2;
+    }
+
+    uint64_t total_size = 0;
+    for (int i = 0; i < apk_count; i++) {
+        at_resolve_local_path(apks[i], false, resolved_apks[i], sizeof(resolved_apks[i]));
+        struct stat st;
+        if (stat(resolved_apks[i], &st) != 0) {
+            fprintf(stderr, "adb: cannot stat '%s': %s\n", apks[i], strerror(errno));
+            return 1;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            fprintf(stderr, "adb: '%s' is not a regular file\n", apks[i]);
+            return 1;
+        }
+        apk_sizes[i] = (uint64_t)st.st_size;
+        total_size += apk_sizes[i];
+    }
+
+    char create_cmd[768];
+    snprintf(create_cmd, sizeof(create_cmd), "pm install-create%s -S %llu",
+             pm_flags, (unsigned long long)total_size);
+
+    char *out = NULL;
+    char *err = NULL;
+    int exit_code = 0;
+    if (adb_shell_exec_capture(conn, create_cmd, &out, NULL, &err, NULL, &exit_code) != 0) {
+        fprintf(stderr, "adb: pm install-create failed\n");
+        return 1;
+    }
+
+    char session_id[32] = "";
+    if (out) {
+        const char *lb = strchr(out, '[');
+        const char *rb = lb ? strchr(lb + 1, ']') : NULL;
+        if (lb && rb && rb > lb + 1 && (size_t)(rb - lb - 1) < sizeof(session_id)) {
+            memcpy(session_id, lb + 1, (size_t)(rb - lb - 1));
+            session_id[rb - lb - 1] = '\0';
+        }
+    }
+    if (!session_id[0] || exit_code != 0) {
+        if (out && out[0]) fputs(out, stderr);
+        if (err && err[0]) fputs(err, stderr);
+        fprintf(stderr, "adb: failed to create install session\n");
+        free(out);
+        free(err);
+        return 1;
+    }
+    free(out);
+    free(err);
+
+    uint8_t *buf = (uint8_t *)malloc(65536);
+    if (!buf) {
+        abandon_install_session(conn, session_id);
+        return 1;
+    }
+
+    for (int i = 0; i < apk_count; i++) {
+        if (*stop_flag) {
+            free(buf);
+            abandon_install_session(conn, session_id);
+            return 1;
+        }
+        FILE *fp = fopen(resolved_apks[i], "rb");
+        if (!fp) {
+            fprintf(stderr, "adb: cannot open '%s': %s\n", apks[i], strerror(errno));
+            free(buf);
+            abandon_install_session(conn, session_id);
+            return 1;
+        }
+
+        char split_name[128];
+        sanitize_split_name(apks[i], i, split_name, sizeof(split_name));
+
+        char dest[384];
+        snprintf(dest, sizeof(dest), "exec:pm install-write -S %llu %s %s -",
+                 (unsigned long long)apk_sizes[i], session_id, split_name);
+
+        adb_stream_t st;
+        if (adb_stream_open(conn, dest, &st, 15000) != 0) {
+            fprintf(stderr, "adb: failed to open '%s'\n", dest);
+            fclose(fp);
+            free(buf);
+            abandon_install_session(conn, session_id);
+            return 1;
+        }
+
+        int wrc = 0;
+        for (;;) {
+            if (*stop_flag) { wrc = 1; break; }
+            size_t n = fread(buf, 1, 65536, fp);
+            if (n == 0) break;
+            if (adb_stream_write(conn, &st, buf, n, 30000) != 0) {
+                fprintf(stderr, "adb: streaming '%s' failed\n", apks[i]);
+                wrc = 1;
+                break;
+            }
+        }
+        fclose(fp);
+
+        char resp[512] = "";
+        size_t rpos = 0;
+        if (wrc == 0) {
+            for (;;) {
+                uint8_t *rdata = NULL;
+                int rn = adb_stream_read(conn, &st, &rdata, 30000);
+                if (rn <= 0) {
+                    free(rdata);
+                    break;
+                }
+                size_t copy_n = (rpos + (size_t)rn < sizeof(resp) - 1)
+                                    ? (size_t)rn
+                                    : (sizeof(resp) - 1 - rpos);
+                if (copy_n > 0) {
+                    memcpy(resp + rpos, rdata, copy_n);
+                    rpos += copy_n;
+                    resp[rpos] = '\0';
+                }
+                free(rdata);
+            }
+        }
+        adb_stream_close(conn, &st);
+
+        if (wrc != 0 || strstr(resp, "Success") == NULL) {
+            if (resp[0]) fputs(resp, stderr);
+            fprintf(stderr, "adb: install-write failed for '%s'\n", apks[i]);
+            free(buf);
+            abandon_install_session(conn, session_id);
+            return 1;
+        }
+    }
+    free(buf);
+
+    char commit_cmd[128];
+    snprintf(commit_cmd, sizeof(commit_cmd), "pm install-commit %s", session_id);
+    int rc = adb_shell_exec(conn, commit_cmd, stop_flag);
+    if (rc != 0) {
+        abandon_install_session(conn, session_id);
+    }
+    return rc;
 }

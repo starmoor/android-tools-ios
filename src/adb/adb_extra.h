@@ -13,5 +13,7 @@ int adb_cmd_app(adb_conn_t *conn, int argc, char **argv, bool json_out,
                 volatile sig_atomic_t *stop_flag);
 int adb_cmd_ui(adb_conn_t *conn, int argc, char **argv, bool json_out,
                volatile sig_atomic_t *stop_flag);
+int adb_cmd_install_multiple(adb_conn_t *conn, int argc, char **argv,
+                             volatile sig_atomic_t *stop_flag);
 
 #endif /* ADB_EXTRA_H */

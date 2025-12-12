@@ -46,6 +46,7 @@ static void print_usage(void) {
         "  pull <remote> [local]         Copy remote file/directory to local\n"
         "  ls <remote>                   List remote directory entries\n"
         "  install [-r|-t|-g|-d] <apk>   Push and install an APK\n"
+        "  install-multiple [opts] <apks...>  Stream-install split APKs\n"
         "  uninstall [-k] <package>      Uninstall a package\n"
         "  sideload <ota.zip>            Sideload OTA package in recovery mode\n"
         "  logcat [args...]              Stream device logs\n"
@@ -449,6 +450,8 @@ int main(int argc, char **argv) {
                 rc = adb_shell_exec(&conn, scmd, &g_stop);
             }
         }
+    } else if (strcmp(cmd, "install-multiple") == 0) {
+        rc = adb_cmd_install_multiple(&conn, cmd_argc, cmd_argv, &g_stop);
     } else if (strcmp(cmd, "uninstall") == 0) {
         if (cmd_argc < 1) {
             fprintf(stderr, "Usage: adb uninstall [-k] <package>\n");
