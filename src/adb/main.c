@@ -60,8 +60,8 @@ static void print_usage(void) {
         "  forward tcp:<loc> tcp:<rem>   Forward local TCP port to device (Ctrl-C stops)\n"
         "  screenshot [out.png|-]        Capture device screen as PNG\n"
         "  open <url>                    Open URL / deep link on device\n"
-        "  app list|launch|stop ...      List, launch, or force-stop apps\n"
-        "  ui tap|swipe|text|key|dump    Basic UI automation and hierarchy dump\n",
+        "  app list|info|launch|stop|clear|grant|revoke ...  Manage apps & permissions\n"
+        "  ui tap|swipe|text|key|dump|find ...               UI automation & node search\n",
         AT_VERSION);
 }
 

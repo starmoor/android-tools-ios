@@ -16,7 +16,7 @@
 ## 支持命令
 
 - **`adb`**：`devices [-l]`、`wait-for-device`、`shell`（`shell_v2` 交互式 PTY / 单条命令，自动回退经典 `shell:`）、`exec-out`、`push` / `pull`（`sync` v2 + `delayed_ack`，支持单文件与目录递归）、`ls`、`install`、`install-multiple`（Split APK 流式安装）、`uninstall`、`sideload`、`logcat`、`reboot`、`remount`、`tcpip`、`usb`、`root`、`unroot`、`get-state`、`get-serialno`、`connect`、`forward`
-- **便捷命令与结构化输出**：全局 `--json`（`devices`、`ls`、`get-state`、`get-serialno`、`connect`、`app list`、`screenshot`、`ui dump`）、`screenshot [out.png|-]`、`open <url>`、`app list|launch|stop`、`ui tap|swipe|text|key|dump`
+- **便捷命令与结构化输出**：全局 `--json`（`devices`、`ls`、`get-state`、`get-serialno`、`connect`、`app list|info`、`screenshot`、`ui dump|find`）、`screenshot [out.png|-]`、`open <url>`、`app list|info|launch|stop|clear|grant|revoke`、`ui tap|swipe|text|key|dump|find`
 - **`fastboot`**：`devices`、`getvar`、`flash`、`boot`、`erase`、`set_active`、`oem`、`flashing`、`reboot`、`continue`
 
 ## 与官方 `adb` 的区别
@@ -70,7 +70,7 @@ Connect an Android phone to your iPhone over a USB-C cable (or a USB-C hub) and 
 ## Supported Commands
 
 - **`adb`**: `devices [-l]`, `wait-for-device`, `shell` (`shell_v2` interactive PTY or single command, with legacy `shell:` fallback), `exec-out`, `push` / `pull` (`sync` v2 + `delayed_ack`, files and recursive directories), `ls`, `install`, `install-multiple` (streaming Split APK install), `uninstall`, `sideload`, `logcat`, `reboot`, `remount`, `tcpip`, `usb`, `root`, `unroot`, `get-state`, `get-serialno`, `connect`, `forward`
-- **Ergonomic commands & JSON**: global `--json` (`devices`, `ls`, `get-state`, `get-serialno`, `connect`, `app list`, `screenshot`, `ui dump`), `screenshot [out.png|-]`, `open <url>`, `app list|launch|stop`, `ui tap|swipe|text|key|dump`
+- **Ergonomic commands & JSON**: global `--json` (`devices`, `ls`, `get-state`, `get-serialno`, `connect`, `app list|info`, `screenshot`, `ui dump|find`), `screenshot [out.png|-]`, `open <url>`, `app list|info|launch|stop|clear|grant|revoke`, `ui tap|swipe|text|key|dump|find`
 - **`fastboot`**: `devices`, `getvar`, `flash`, `boot`, `erase`, `set_active`, `oem`, `flashing`, `reboot`, `continue`
 
 ## Differences from Official `adb`
@@ -135,7 +135,10 @@ adb --json devices
 adb screenshot screen.png
 adb open https://example.com
 adb --json app list -3
+adb --json app info com.android.settings
 adb app launch com.android.settings
+adb app grant com.example.app CAMERA
+adb --json ui find --clickable "Settings"
 adb ui tap 540 1200 && adb ui key home
 
 # Port forwarding & wireless TCP ADB

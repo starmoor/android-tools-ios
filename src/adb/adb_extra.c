@@ -126,7 +126,292 @@ int adb_cmd_open(adb_conn_t *conn, int argc, char **argv,
     return adb_shell_exec(conn, cmd, stop_flag);
 }
 
-/* --- app list|launch|stop --- */
+/* --- app list|info|launch|stop|clear|grant|revoke --- */
+
+static int strlist_add_unique(char ***list, size_t *count, size_t *cap, const char *val) {
+    if (!val || !val[0]) return 0;
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp((*list)[i], val) == 0) return 0;
+    }
+    if (*count >= *cap) {
+        size_t ncap = (*cap == 0) ? 16 : (*cap * 2);
+        char **nlist = (char **)realloc(*list, ncap * sizeof(char *));
+        if (!nlist) return -1;
+        *list = nlist;
+        *cap = ncap;
+    }
+    char *dup = strdup(val);
+    if (!dup) return -1;
+    (*list)[(*count)++] = dup;
+    return 0;
+}
+
+static void strlist_free(char **list, size_t count) {
+    for (size_t i = 0; i < count; i++) free(list[i]);
+    free(list);
+}
+
+static void trim_right(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n' ||
+                     s[n - 1] == ' '  || s[n - 1] == '\t')) {
+        s[--n] = '\0';
+    }
+}
+
+static const char *skip_ws(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    return s;
+}
+
+static void extract_kv_token(const char *line, const char *key, char *out, size_t cap) {
+    size_t klen = strlen(key);
+    const char *p = strstr(line, key);
+    if (!p) return;
+    p += klen;
+    size_t i = 0;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && i + 1 < cap) {
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+}
+
+static void normalize_permission(const char *perm, char *out, size_t cap) {
+    if (strchr(perm, '.') != NULL) {
+        snprintf(out, cap, "%s", perm);
+    } else {
+        snprintf(out, cap, "android.permission.%s", perm);
+    }
+}
+
+static int app_info(adb_conn_t *conn, const char *pkg, bool json_out) {
+    char qpkg[512];
+    size_t qpos = adb_shell_quote_append(qpkg, sizeof(qpkg), 0, pkg);
+    if (qpos >= sizeof(qpkg)) return 2;
+
+    char cmd[1280];
+    snprintf(cmd, sizeof(cmd),
+             "pm path%s 2>/dev/null; echo '__ADB_APP_INFO_SEP__'; dumpsys package%s",
+             qpkg, qpkg);
+
+    char *out = NULL;
+    char *err = NULL;
+    int exit_code = 0;
+    if (adb_shell_exec_capture(conn, cmd, &out, NULL, &err, NULL, &exit_code) != 0) {
+        fprintf(stderr, "adb: app info failed\n");
+        return 1;
+    }
+    free(err);
+
+    char **apks = NULL;
+    size_t apk_count = 0, apk_cap = 0;
+    char **granted = NULL;
+    size_t granted_count = 0, granted_cap = 0;
+    char **denied = NULL;
+    size_t denied_count = 0, denied_cap = 0;
+
+    char version_name[128] = "";
+    char version_code[64] = "";
+    char min_sdk[32] = "";
+    char target_sdk[32] = "";
+    char uid_str[32] = "";
+    char data_dir[512] = "";
+    char installer[256] = "";
+    char first_install[64] = "";
+    char last_update[64] = "";
+
+    bool in_dumpsys = false;
+    bool in_pkg_section = false;
+    bool pkg_found = false;
+    enum { PERM_NONE = 0, PERM_GRANTED_LEGACY, PERM_INSTALL, PERM_RUNTIME } perm_sec = PERM_NONE;
+
+    char pkg_header[300];
+    snprintf(pkg_header, sizeof(pkg_header), "Package [%s]", pkg);
+
+    char *saveptr = NULL;
+    for (char *line = strtok_r(out, "\n", &saveptr); line; line = strtok_r(NULL, "\n", &saveptr)) {
+        trim_right(line);
+        if (!in_dumpsys) {
+            if (strcmp(line, "__ADB_APP_INFO_SEP__") == 0) {
+                in_dumpsys = true;
+                continue;
+            }
+            if (strncmp(line, "package:", 8) == 0 && line[8]) {
+                strlist_add_unique(&apks, &apk_count, &apk_cap, line + 8);
+                pkg_found = true;
+            }
+            continue;
+        }
+
+        const char *trimmed = skip_ws(line);
+        if (!in_pkg_section) {
+            if (strncmp(trimmed, pkg_header, strlen(pkg_header)) == 0) {
+                in_pkg_section = true;
+                pkg_found = true;
+            }
+            continue;
+        }
+
+        /* Stop if we leave the primary Package [pkg] block. */
+        if (strncmp(trimmed, "Hidden system packages:", 23) == 0 ||
+            strncmp(trimmed, "Dexopt state:", 13) == 0 ||
+            strncmp(trimmed, "Compiler stats:", 15) == 0 ||
+            (strncmp(trimmed, "Package [", 9) == 0 &&
+             strncmp(trimmed, pkg_header, strlen(pkg_header)) != 0)) {
+            break;
+        }
+
+        /* Detect section indentation to exit permission subsections cleanly. */
+        size_t indent = (size_t)(trimmed - line);
+        if (perm_sec != PERM_NONE) {
+            if (indent <= 4 || strstr(trimmed, "permissions:") != NULL ||
+                strncmp(trimmed, "User ", 5) == 0 ||
+                strncmp(trimmed, "overlay paths:", 14) == 0 ||
+                strncmp(trimmed, "legacy overlay", 14) == 0 ||
+                strncmp(trimmed, "queries", 7) == 0) {
+                perm_sec = PERM_NONE;
+            } else {
+                const char *colon = strchr(trimmed, ':');
+                if (colon) {
+                    size_t plen = (size_t)(colon - trimmed);
+                    if (plen > 0 && plen < 256) {
+                        char pname[256];
+                        memcpy(pname, trimmed, plen);
+                        pname[plen] = '\0';
+                        if (strstr(colon + 1, "granted=true") != NULL) {
+                            strlist_add_unique(&granted, &granted_count, &granted_cap, pname);
+                        } else if (strstr(colon + 1, "granted=false") != NULL) {
+                            strlist_add_unique(&denied, &denied_count, &denied_cap, pname);
+                        }
+                    }
+                } else if (perm_sec == PERM_GRANTED_LEGACY && strchr(trimmed, '.') != NULL) {
+                    strlist_add_unique(&granted, &granted_count, &granted_cap, trimmed);
+                }
+                continue;
+            }
+        }
+
+        if (strcmp(trimmed, "grantedPermissions:") == 0) {
+            perm_sec = PERM_GRANTED_LEGACY;
+            continue;
+        }
+        if (strcmp(trimmed, "install permissions:") == 0) {
+            perm_sec = PERM_INSTALL;
+            continue;
+        }
+        if (strcmp(trimmed, "runtime permissions:") == 0) {
+            perm_sec = PERM_RUNTIME;
+            continue;
+        }
+
+        if (!uid_str[0]) {
+            extract_kv_token(trimmed, "userId=", uid_str, sizeof(uid_str));
+            if (!uid_str[0]) extract_kv_token(trimmed, "appId=", uid_str, sizeof(uid_str));
+        }
+        if (!version_code[0] && strncmp(trimmed, "versionCode=", 12) == 0) {
+            extract_kv_token(trimmed, "versionCode=", version_code, sizeof(version_code));
+            extract_kv_token(trimmed, "minSdk=", min_sdk, sizeof(min_sdk));
+            extract_kv_token(trimmed, "targetSdk=", target_sdk, sizeof(target_sdk));
+        }
+        if (!version_name[0] && strncmp(trimmed, "versionName=", 12) == 0) {
+            snprintf(version_name, sizeof(version_name), "%s", trimmed + 12);
+        }
+        if (!data_dir[0] && strncmp(trimmed, "dataDir=", 8) == 0) {
+            snprintf(data_dir, sizeof(data_dir), "%s", trimmed + 8);
+        }
+        if (!installer[0] && strncmp(trimmed, "installerPackageName=", 21) == 0) {
+            if (strcmp(trimmed + 21, "null") != 0) {
+                snprintf(installer, sizeof(installer), "%s", trimmed + 21);
+            }
+        }
+        if (!first_install[0] && strncmp(trimmed, "firstInstallTime=", 17) == 0) {
+            snprintf(first_install, sizeof(first_install), "%s", trimmed + 17);
+        }
+        if (!last_update[0] && strncmp(trimmed, "lastUpdateTime=", 15) == 0) {
+            snprintf(last_update, sizeof(last_update), "%s", trimmed + 15);
+        }
+    }
+    free(out);
+
+    if (!pkg_found) {
+        fprintf(stderr, "adb: package '%s' not found\n", pkg);
+        strlist_free(apks, apk_count);
+        strlist_free(granted, granted_count);
+        strlist_free(denied, denied_count);
+        return 1;
+    }
+
+    if (json_out) {
+        fputs("{\"package\":", stdout);
+        adb_json_print_str(stdout, pkg);
+        fputs(",\"versionName\":", stdout);
+        adb_json_print_str(stdout, version_name);
+        if (version_code[0]) fprintf(stdout, ",\"versionCode\":%lld", strtoll(version_code, NULL, 10));
+        if (min_sdk[0])      fprintf(stdout, ",\"minSdk\":%d", atoi(min_sdk));
+        if (target_sdk[0])   fprintf(stdout, ",\"targetSdk\":%d", atoi(target_sdk));
+        if (uid_str[0])      fprintf(stdout, ",\"uid\":%d", atoi(uid_str));
+        if (data_dir[0]) {
+            fputs(",\"dataDir\":", stdout);
+            adb_json_print_str(stdout, data_dir);
+        }
+        if (installer[0]) {
+            fputs(",\"installer\":", stdout);
+            adb_json_print_str(stdout, installer);
+        }
+        if (first_install[0]) {
+            fputs(",\"firstInstallTime\":", stdout);
+            adb_json_print_str(stdout, first_install);
+        }
+        if (last_update[0]) {
+            fputs(",\"lastUpdateTime\":", stdout);
+            adb_json_print_str(stdout, last_update);
+        }
+        fputs(",\"apks\":[", stdout);
+        for (size_t i = 0; i < apk_count; i++) {
+            if (i > 0) fputc(',', stdout);
+            adb_json_print_str(stdout, apks[i]);
+        }
+        fputs("],\"grantedPermissions\":[", stdout);
+        for (size_t i = 0; i < granted_count; i++) {
+            if (i > 0) fputc(',', stdout);
+            adb_json_print_str(stdout, granted[i]);
+        }
+        fputs("],\"deniedPermissions\":[", stdout);
+        for (size_t i = 0; i < denied_count; i++) {
+            if (i > 0) fputc(',', stdout);
+            adb_json_print_str(stdout, denied[i]);
+        }
+        fputs("]}\n", stdout);
+    } else {
+        printf("package: %s\n", pkg);
+        if (version_name[0])  printf("versionName: %s\n", version_name);
+        if (version_code[0])  printf("versionCode: %s\n", version_code);
+        if (min_sdk[0])       printf("minSdk: %s\n", min_sdk);
+        if (target_sdk[0])    printf("targetSdk: %s\n", target_sdk);
+        if (uid_str[0])       printf("uid: %s\n", uid_str);
+        if (data_dir[0])      printf("dataDir: %s\n", data_dir);
+        if (installer[0])     printf("installer: %s\n", installer);
+        if (first_install[0]) printf("firstInstallTime: %s\n", first_install);
+        if (last_update[0])   printf("lastUpdateTime: %s\n", last_update);
+        if (apk_count > 0) {
+            printf("apks: (%zu)\n", apk_count);
+            for (size_t i = 0; i < apk_count; i++) printf("  %s\n", apks[i]);
+        }
+        if (granted_count > 0) {
+            printf("grantedPermissions: (%zu)\n", granted_count);
+            for (size_t i = 0; i < granted_count; i++) printf("  %s\n", granted[i]);
+        }
+        if (denied_count > 0) {
+            printf("deniedPermissions: (%zu)\n", denied_count);
+            for (size_t i = 0; i < denied_count; i++) printf("  %s\n", denied[i]);
+        }
+    }
+
+    strlist_free(apks, apk_count);
+    strlist_free(granted, granted_count);
+    strlist_free(denied, denied_count);
+    return 0;
+}
 
 static int app_list(adb_conn_t *conn, int argc, char **argv, bool json_out) {
     char cmd[1024];
@@ -206,14 +491,25 @@ int adb_cmd_app(adb_conn_t *conn, int argc, char **argv, bool json_out,
         fprintf(stderr,
                 "Usage:\n"
                 "  adb app list [-3|-s|-f|-e|-d] [filter]\n"
+                "  adb app info <package>\n"
                 "  adb app launch <package>\n"
-                "  adb app stop <package>\n");
+                "  adb app stop <package>\n"
+                "  adb app clear <package>\n"
+                "  adb app grant <package> <permission>\n"
+                "  adb app revoke <package> <permission>\n");
         return 2;
     }
 
     const char *sub = argv[0];
     if (strcmp(sub, "list") == 0) {
         return app_list(conn, argc - 1, argv + 1, json_out);
+    }
+    if (strcmp(sub, "info") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "Usage: adb app info <package>\n");
+            return 2;
+        }
+        return app_info(conn, argv[1], json_out);
     }
     if (strcmp(sub, "launch") == 0) {
         if (argc < 2) {
@@ -242,175 +538,33 @@ int adb_cmd_app(adb_conn_t *conn, int argc, char **argv, bool json_out,
         if (pos >= sizeof(cmd)) return 2;
         return adb_shell_exec(conn, cmd, stop_flag);
     }
+    if (strcmp(sub, "clear") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "Usage: adb app clear <package>\n");
+            return 2;
+        }
+        char cmd[512];
+        size_t pos = (size_t)snprintf(cmd, sizeof(cmd), "pm clear");
+        pos = adb_shell_quote_append(cmd, sizeof(cmd), pos, argv[1]);
+        if (pos >= sizeof(cmd)) return 2;
+        return adb_shell_exec(conn, cmd, stop_flag);
+    }
+    if (strcmp(sub, "grant") == 0 || strcmp(sub, "revoke") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: adb app %s <package> <permission>\n", sub);
+            return 2;
+        }
+        char full_perm[256];
+        normalize_permission(argv[2], full_perm, sizeof(full_perm));
+        char cmd[768];
+        size_t pos = (size_t)snprintf(cmd, sizeof(cmd), "pm %s", sub);
+        pos = adb_shell_quote_append(cmd, sizeof(cmd), pos, argv[1]);
+        pos = adb_shell_quote_append(cmd, sizeof(cmd), pos, full_perm);
+        if (pos >= sizeof(cmd)) return 2;
+        return adb_shell_exec(conn, cmd, stop_flag);
+    }
 
     fprintf(stderr, "adb app: unknown subcommand '%s'\n", sub);
-    return 2;
-}
-
-/* --- ui tap|swipe|text|key|dump --- */
-
-static const char *resolve_key_alias(const char *key) {
-    static const struct { const char *alias; const char *keycode; } map[] = {
-        { "home",      "KEYCODE_HOME" },
-        { "back",      "KEYCODE_BACK" },
-        { "power",     "KEYCODE_POWER" },
-        { "enter",     "KEYCODE_ENTER" },
-        { "del",       "KEYCODE_DEL" },
-        { "backspace", "KEYCODE_DEL" },
-        { "tab",       "KEYCODE_TAB" },
-        { "space",     "KEYCODE_SPACE" },
-        { "volup",     "KEYCODE_VOLUME_UP" },
-        { "voldown",   "KEYCODE_VOLUME_DOWN" },
-        { "mute",      "KEYCODE_VOLUME_MUTE" },
-        { "menu",      "KEYCODE_MENU" },
-        { "recent",    "KEYCODE_APP_SWITCH" },
-        { "recents",   "KEYCODE_APP_SWITCH" },
-        { "up",        "KEYCODE_DPAD_UP" },
-        { "down",      "KEYCODE_DPAD_DOWN" },
-        { "left",      "KEYCODE_DPAD_LEFT" },
-        { "right",     "KEYCODE_DPAD_RIGHT" },
-        { "wake",      "KEYCODE_WAKEUP" },
-        { "sleep",     "KEYCODE_SLEEP" },
-        { "esc",       "KEYCODE_ESCAPE" },
-    };
-    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
-        if (strcasecmp(key, map[i].alias) == 0) return map[i].keycode;
-    }
-    return key;
-}
-
-int adb_cmd_ui(adb_conn_t *conn, int argc, char **argv, bool json_out,
-               volatile sig_atomic_t *stop_flag) {
-    if (argc < 1) {
-        fprintf(stderr,
-                "Usage:\n"
-                "  adb ui tap <x> <y>\n"
-                "  adb ui swipe <x1> <y1> <x2> <y2> [duration_ms]\n"
-                "  adb ui text <string...>\n"
-                "  adb ui key <keycode|home|back|power|enter|volup|voldown|...>\n"
-                "  adb ui dump [out.xml]\n");
-        return 2;
-    }
-
-    const char *sub = argv[0];
-    if (strcmp(sub, "tap") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: adb ui tap <x> <y>\n");
-            return 2;
-        }
-        char cmd[128];
-        snprintf(cmd, sizeof(cmd), "input tap %s %s", argv[1], argv[2]);
-        return adb_shell_exec(conn, cmd, stop_flag);
-    }
-    if (strcmp(sub, "swipe") == 0) {
-        if (argc < 5) {
-            fprintf(stderr, "Usage: adb ui swipe <x1> <y1> <x2> <y2> [duration_ms]\n");
-            return 2;
-        }
-        char cmd[192];
-        if (argc >= 6) {
-            snprintf(cmd, sizeof(cmd), "input swipe %s %s %s %s %s",
-                     argv[1], argv[2], argv[3], argv[4], argv[5]);
-        } else {
-            snprintf(cmd, sizeof(cmd), "input swipe %s %s %s %s",
-                     argv[1], argv[2], argv[3], argv[4]);
-        }
-        return adb_shell_exec(conn, cmd, stop_flag);
-    }
-    if (strcmp(sub, "text") == 0) {
-        if (argc < 2) {
-            fprintf(stderr, "Usage: adb ui text <string...>\n");
-            return 2;
-        }
-        /* Android `input text` treats %s as space. */
-        char encoded[2048];
-        size_t epos = 0;
-        for (int i = 1; i < argc && epos + 4 < sizeof(encoded); i++) {
-            if (i > 1) {
-                encoded[epos++] = '%';
-                encoded[epos++] = 's';
-            }
-            for (const char *p = argv[i]; *p && epos + 4 < sizeof(encoded); p++) {
-                if (*p == ' ') {
-                    encoded[epos++] = '%';
-                    encoded[epos++] = 's';
-                } else {
-                    encoded[epos++] = *p;
-                }
-            }
-        }
-        encoded[epos] = '\0';
-
-        char cmd[4096];
-        size_t pos = (size_t)snprintf(cmd, sizeof(cmd), "input text");
-        pos = adb_shell_quote_append(cmd, sizeof(cmd), pos, encoded);
-        if (pos >= sizeof(cmd)) return 2;
-        return adb_shell_exec(conn, cmd, stop_flag);
-    }
-    if (strcmp(sub, "key") == 0) {
-        if (argc < 2) {
-            fprintf(stderr, "Usage: adb ui key <keycode|alias>\n");
-            return 2;
-        }
-        const char *kc = resolve_key_alias(argv[1]);
-        char cmd[128];
-        size_t pos = (size_t)snprintf(cmd, sizeof(cmd), "input keyevent");
-        pos = adb_shell_quote_append(cmd, sizeof(cmd), pos, kc);
-        if (pos >= sizeof(cmd)) return 2;
-        return adb_shell_exec(conn, cmd, stop_flag);
-    }
-    if (strcmp(sub, "dump") == 0) {
-        const char *dump_cmd =
-            "uiautomator dump /data/local/tmp/_adb_ui_dump.xml >/dev/null "
-            "&& cat /data/local/tmp/_adb_ui_dump.xml; "
-            "_rc=$?; rm -f /data/local/tmp/_adb_ui_dump.xml; exit $_rc";
-        char *xml = NULL;
-        size_t xml_len = 0;
-        char *err = NULL;
-        int exit_code = 0;
-        if (adb_shell_exec_capture(conn, dump_cmd, &xml, &xml_len, &err, NULL, &exit_code) != 0) {
-            fprintf(stderr, "adb: ui dump failed\n");
-            return 1;
-        }
-        if (err && err[0]) fputs(err, stderr);
-        free(err);
-
-        if (exit_code != 0 || xml_len == 0) {
-            free(xml);
-            return exit_code ? exit_code : 1;
-        }
-
-        if (argc >= 2) {
-            char resolved[PATH_MAX];
-            at_resolve_local_path(argv[1], true, resolved, sizeof(resolved));
-            FILE *fp = fopen(resolved, "wb");
-            if (!fp) {
-                fprintf(stderr, "adb: cannot create '%s': %s\n", argv[1], strerror(errno));
-                free(xml);
-                return 1;
-            }
-            fwrite(xml, 1, xml_len, fp);
-            fclose(fp);
-            if (json_out) {
-                fputs("{\"path\":", stdout);
-                adb_json_print_str(stdout, argv[1]);
-                fprintf(stdout, ",\"bytes\":%zu}\n", xml_len);
-            } else {
-                printf("Saved UI hierarchy to %s (%zu bytes)\n", argv[1], xml_len);
-            }
-        } else if (json_out) {
-            fputs("{\"xml\":", stdout);
-            adb_json_print_str(stdout, xml);
-            fputs("}\n", stdout);
-        } else {
-            fwrite(xml, 1, xml_len, stdout);
-            if (xml[xml_len - 1] != '\n') fputc('\n', stdout);
-        }
-        free(xml);
-        return 0;
-    }
-
-    fprintf(stderr, "adb ui: unknown subcommand '%s'\n", sub);
     return 2;
 }
 
