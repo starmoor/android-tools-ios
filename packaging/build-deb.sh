@@ -94,6 +94,26 @@ EOF
 sed -i '' "s|__PREFIX__|${PREFIX}|g" "$STAGE/DEBIAN/postinst"
 chmod 0755 "$STAGE/DEBIAN/postinst"
 
+cat > "$STAGE/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+case "$1" in
+    remove|purge)
+        for d in \
+            /var/mobile/.android \
+            /var/root/.android \
+            /tmp/.android \
+            /rootfs/var/mobile/.android \
+            /rootfs/var/root/.android \
+            /rootfs/tmp/.android
+        do
+            rm -rf "$d" 2>/dev/null || true
+        done
+        ;;
+esac
+exit 0
+EOF
+chmod 0755 "$STAGE/DEBIAN/postrm"
+
 mkdir -p "$ROOT_DIR/dist"
 if command -v dpkg-deb >/dev/null 2>&1; then
     dpkg-deb --root-owner-group -b -Zxz "$STAGE" "$OUT_DEB"
