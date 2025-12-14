@@ -7,7 +7,7 @@
 SDK          ?= $(HOME)/theos/sdks/iPhoneOS16.5.sdk
 IUSBHOST_DIR ?= $(CURDIR)/../iUSBHost
 ARCH         ?= arm64
-IOS_MIN      ?= 14.0
+IOS_MIN      ?= 12.0
 CC           ?= /usr/bin/clang
 LDID         ?= ldid
 
